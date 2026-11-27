@@ -2,14 +2,13 @@
 
 # 小米声桥 (ShengQiao)
 
-**保留小米系统录音习惯，把录音和转写自动同步到你自己的 WebDAV / NAS / Obsidian。**
+**声桥 · 文本同步**可以把每通录音的总结和转写按月保存到自己的 WebDAV，也可以同时备份录音。
 
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Android%2013%2B-green.svg)]()
 [![Min%20SDK](https://img.shields.io/badge/min%20SDK-33-orange.svg)]()
 [![Target%20SDK](https://img.shields.io/badge/target%20SDK-36-orange.svg)]()
-[![Latest%20Release](https://img.shields.io/github/v/release/yuhuotech/shengqiao)](https://github.com/yuhuotech/shengqiao/releases/latest)
-[![CI](https://img.shields.io/github/actions/workflow/status/yuhuotech/shengqiao/release.yml)](https://github.com/yuhuotech/shengqiao/actions/workflows/release.yml)
+[![CI](https://img.shields.io/github/actions/workflow/status/GebiWangGe/shengqiao/release.yml)](https://github.com/GebiWangGe/shengqiao/actions/workflows/release.yml)
 
 Kotlin 原生 Android 应用，通过内置无线调试连接读取小米录音机和本地转写，
 上传到任意 WebDAV 服务器，并按月归档一份 Markdown 到 Obsidian 仓库。
@@ -19,6 +18,7 @@ Kotlin 原生 Android 应用，通过内置无线调试连接读取小米录音�
 ## 目录
 
 - [背景](#背景)
+- [按日期和关键词同步文本](#按日期和关键词同步文本)
 - [特性](#特性)
 - [界面预览](#界面预览)
 - [架构](#架构)
@@ -38,12 +38,24 @@ Kotlin 原生 Android 应用，通过内置无线调试连接读取小米录音�
 
 > 不会上传任何数据到第三方服务器。所有文件只在你配置的目标地址之间流动。
 
+## 按日期和关键词同步文本
+
+在「设置」→「同步服务器」里配置。首次配置时，默认勾选「仅同步文本」，同步起始日期默认为手机当天。
+
+1. **选择同步内容。** 勾选「仅同步文本」后，音频留在手机上。每通录音的总结和转写写入同一份 Markdown，默认位置为 `/obsidian/小米录音/YYYYMM/录音名.md`。只有总结或只有转写时也可同步，另一项生成后可在后续同步时补齐。需要备份音频时，取消勾选即可启用双目录输出。
+2. **选择同步起始日期。** 批量和自动同步从所选日期开始，包含当天，按手机本地的录音创建日期判断。把起始日期往前调时，保存前会显示当前清单预计新增的录音数。
+3. **填写关键词。** 标题命中任一排除词就跳过。标题或总结合计只需命中一个包含词，两栏都留空则接受符合日期和排除条件的录音。多个词可用中英文逗号、顿号或换行分隔。
+4. **预览并保存。** 先刷新录音列表，再点「预览筛选结果」，可逐条看到命中、排除或等待文本的原因。核对后点「保存配置」。放宽关键词只对新录音自动生效；以前被旧规则挡住的录音，如果符合当前关键词，可以在详情页确认后单独补传。
+
+例如，只想同步今天起涉及合同的工作通话，可以把起始日期设为今天，在「包含 · 总结关键词」填「合同」，在「排除 · 标题关键词」填需要跳过的联系人名。总结尚未生成时，这类录音会等待后续判断。
+
 ## 特性
 
 - **自动发现录音与转写**：以 shell 身份调用小米本地备份（MiuiBackup）一次性获取录音列表、转写片段和摘要，读取原始音频文件。
 - **内容身份 + 改名**：用实际文件 SHA-256 作为唯一标识，重命名后通过 WebDAV `MOVE` 改名而不重新上传；稳定 ID 保留同步记录。
 - **WebDAV / NAS 同步**：支持 `Basic` 与 `Digest` 鉴权，HTTPS + 系统证书，可选 HTTP 出口；连接测试、错误诊断、失败重试。
-- **双目录输出**：主目录 `/shengqiao` 保存音频、文本 JSON、摘要和元数据；Obsidian 目录 `/obsidian/小米录音/YYYYMM/录音名.md` 按录音创建月份归档。
+- **音频备份模式的双目录输出**：主目录 `/shengqiao` 保存音频、文本 JSON、摘要和元数据；Obsidian 目录 `/obsidian/小米录音/YYYYMM/录音名.md` 按录音创建月份归档。
+- **WebDAV 大小校验**使用原始字节数，兼容经代理传输时启用压缩的服务。
 - **可断点恢复**：上传到临时名后再 `MOVE` 覆盖正式名；任务被系统杀掉后重启仍会补全。
 - **三种外观模式**：跟随系统 / 深色 / 浅色；首页同步面板、详情页头部可滚动收展，并保留手动展开入口。
 - **轻量定时自动同步**：可关闭；开启后系统约每小时调度，仅在非按流量计费的 Wi-Fi 且电量充足时检测，有增量才上传。
@@ -100,21 +112,17 @@ Xiaomi Recorder App
 
 > 前置条件：Android 13+ 的兼容小米手机、开发者选项中的无线调试和 WLAN，以及 WebDAV 服务。部分系统通知样式会隐藏配对通知操作，可临时切换为 Android 通知样式。
 
-1. 在 [Releases](https://github.com/yuhuotech/shengqiao/releases/latest) 下载 `xiaomi-shengqiao-release-v版本号.apk`，安装到手机。
-2. 打开「小米声桥」→ 顶部「设置」→「同步服务器」，填写 WebDAV 地址 / 账号 / 密码。
+1. 按下方「构建与签名」生成并安装本仓库的 APK。定制版显示为「声桥 · 文本同步」，可与原版并存。
+2. 打开「声桥 · 文本同步」→ 顶部「设置」→「同步服务器」，填写 WebDAV 地址 / 账号 / 密码。
    - 主同步目录默认 `/shengqiao`，Obsidian 转写目录默认 `/obsidian/小米录音`，都可改。
    - 点「测试连接」会先登录、创建目录、写读回、清理验证文件，全过才提示「连接成功」。
 3. 首次使用在「设置」→「读取授权」中选择「首次配对」，在系统无线调试页面打开配对码窗口，展开声桥通知并输入配对码。返回声桥后点击「连接读取服务」。
 4. 「刷新录音」会一次性把本地录音和转写导入并展示在首页。
-5. 「一键同步」上传全部；或者点进某条录音，在详情页右上角「同步」单独补传（即使有自动同步在跑，单条也会立即执行）。
+5. 按上方说明保存日期和关键词，点「一键同步」上传符合规则的录音；需要定时处理时，在「设置」→「自动同步」开启。起始日期以前的录音也可以在详情页单独补传，当前关键词规则仍然生效。
 
 读取服务运行期间，关闭无线调试或重新打开声桥不需要再次配对或启动。手机重启后需重新启动读取服务；也可在「读取授权」中查看电脑 USB 启动命令。
 
-## 检查应用更新
-
-在「设置」→「应用更新」中选择是否使用国内 GitHub 代理，点击「检查更新」。发现新版本后，需点击「更新」才会下载；下载完成后按系统提示允许安装并确认覆盖安装。应用不会自动检查或自动安装新版本。
-
-启用代理时，版本查询和安装包下载会依次尝试 `gh-proxy.com`、`gh-proxy.org` 和 `gh.llkk.cc`，代理为第三方服务，可能不可用或发生变化。下载完成后会核对 Release 提供的文件大小和 SHA-256，并检查包名、版本与已安装应用的签名；Android 安装器还会进行安装校验。请使用相同签名覆盖安装，不要先卸载旧版本。
+升级定制版时，安装包须使用与已安装版本相同的包名和签名。
 
 ## 构建与签名
 
@@ -122,6 +130,8 @@ Xiaomi Recorder App
 
 ```bash
 export ANDROID_HOME=/path/to/android-sdk
+# Gradle 配置阶段需要这三个值。仅构建 debug 时可使用占位值。
+export SHENGQIAO_STORE_PASSWORD=unused SHENGQIAO_KEY_ALIAS=unused SHENGQIAO_KEY_PASSWORD=unused
 ./gradlew :app:assembleDebug :app:testDebugUnitTest :app:lintDebug
 adb -s <serial> install -r app/build/outputs/apk/debug/app-debug.apk
 ```
