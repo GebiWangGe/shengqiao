@@ -14,6 +14,7 @@ data class Recording(
     val sourceId: String = id, val contentSha256: String = "", val modifiedAt: Long = 0,
     val skipReason: String = ""
 ) {
+    val hasText: Boolean get() = transcript.isNotBlank() || summary.isNotBlank()
     val transcriptHash: String by lazy { if (transcript.isBlank()) "" else hash(transcriptJson) }
     val metadataHash: String by lazy { hash(metadata) }
     val summaryHash: String by lazy { if (summary.isBlank()) "" else hash(summary) }

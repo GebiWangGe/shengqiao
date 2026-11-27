@@ -8,10 +8,12 @@ data class ObsidianReceipt(val fingerprint: String, val path: String, val sha256
 
 /** The hidden per-record receipt keeps flat Markdown names independent of recording identity. */
 class ObsidianSync(private val dav: WebDav, val destination: String) {
+    fun prepare() = dav.prepare()
+
     fun upload(r: Recording): String = uploadWithReceipt(r).fingerprint
 
-    fun uploadWithReceipt(r: Recording): ObsidianReceipt {
-        if (r.transcript.isBlank()) return ObsidianReceipt("", "", "", 0)
+    fun uploadWithReceipt(r: Recording, allowSummaryOnly: Boolean = false): ObsidianReceipt {
+        if (r.transcript.isBlank() && !(allowSummaryOnly && r.summary.isNotBlank())) return ObsidianReceipt("", "", "", 0)
         require(r.id.matches(Regex("[a-f0-9]{40}|[a-f0-9]{64}")))
         dav.ensureDirectory(".shengqiao")
         val statePath = ".shengqiao/${r.id}.json"

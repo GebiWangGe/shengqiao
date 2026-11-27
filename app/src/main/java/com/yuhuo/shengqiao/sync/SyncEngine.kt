@@ -19,6 +19,15 @@ class SyncEngine(private val bridge: IRecorderBridge, private val dav: WebDav,
     fun upload(r: Recording, old: SyncMark, remoteIndex: RemoteSyncIndex,
                ensurePrepared: () -> Unit, save: (SyncMark) -> Unit): SyncMark {
         if (cancelled.get()) throw InterruptedIOException("同步已停止")
+        if (dav.textOnly) {
+            check(r.hasText) { "等待系统生成文本，生成后将补同步" }
+            val notes = requireNotNull(obsidian)
+            progress("同步 Markdown 文本", 0, 0)
+            notes.prepare()
+            val receipt = notes.uploadWithReceipt(r, allowSummaryOnly = true)
+            return old.copy(obsidian = receipt.fingerprint, error = "",
+                time = System.currentTimeMillis()).also(save)
+        }
         val before = bridge.fileInfo(r.path)
         check(before[0] > 0) { "音频不存在或为空，请刷新录音列表" }
         check(before[1] < System.currentTimeMillis() - 5000) { "录音文件仍在变化，稍后重试" }

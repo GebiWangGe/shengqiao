@@ -142,6 +142,6 @@ class Store(context: Context, name: String = "shengqiao.db") : SQLiteOpenHelper(
         writableDatabase.delete("sync_marks", "destination=?", arrayOf(destination))
     }
 
-    fun state(r: Recording, mark: SyncMark, obsidianDestination: String = ""): String =
-        SyncStatus.state(r, mark, obsidianDestination)
+    fun state(r: Recording, mark: SyncMark, obsidianDestination: String = "", textOnly: Boolean = false): String =
+        SyncStatus.state(r, mark, obsidianDestination, textOnly)
 }

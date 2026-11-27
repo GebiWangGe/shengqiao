@@ -4,11 +4,11 @@ android {
     namespace = "com.yuhuo.shengqiao"
     compileSdk = 36
     defaultConfig {
-        applicationId = "com.yuhuo.shengqiao"
+        applicationId = "com.yuhuo.shengqiao.textsync"
         minSdk = 33
         targetSdk = 36
-        versionCode = 19
-        versionName = "0.5.7"
+        versionCode = 20
+        versionName = "0.5.7-text.2"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     buildFeatures { aidl = true; buildConfig = true }

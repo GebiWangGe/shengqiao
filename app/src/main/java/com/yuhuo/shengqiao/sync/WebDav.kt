@@ -24,6 +24,7 @@ class DavHttpException(val status: Int, val method: String, message: String) : I
 
 class WebDav(private val config: DavConfig, private val cancelled: AtomicBoolean = AtomicBoolean(false),
              private val diagnostic: (String) -> Unit = {}) {
+    val textOnly: Boolean get() = config.textOnly
     private val client = OkHttpClient.Builder().connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS).writeTimeout(60, TimeUnit.SECONDS)
         .followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false).build()
@@ -55,7 +56,11 @@ class WebDav(private val config: DavConfig, private val cancelled: AtomicBoolean
         val builder = Request.Builder().url(url).method(method, body).header("User-Agent", "ShengQiao/0.5.0")
         // Some DAV servers incorrectly send an HTML body for HEAD 404. Do not let
         // those unread bytes contaminate the next HTTP/1.1 response in the pool.
-        if (method == "HEAD") builder.header("Connection", "close")
+        if (method == "HEAD") {
+            builder.header("Connection", "close")
+            // File sizes refer to stored bytes. A gzip response may omit Content-Length.
+            builder.header("Accept-Encoding", "identity")
+        }
         headers.forEach { (key, value) -> builder.header(key, value) }
         repeat(3) { attempt ->
             checkCancelled()

@@ -127,7 +127,7 @@ class SyncService : Service() {
                     val previous = store.recordings()
                     val loaded = RecorderSnapshot.load(bridge, previous, SyncDependencies.directory(this))
                     val snapshot = loaded.snapshot
-                    val verified = RecordingScanner.verify(snapshot.recordings, previous, bridge, token, loaded.cached) { index, total ->
+                    val verified = if (settings.load().textOnly) snapshot.recordings else RecordingScanner.verify(snapshot.recordings, previous, bridge, token, loaded.cached) { index, total ->
                         post { scanState(Operation.scan.copy(message = "刷新本地录音状态 $index/$total")) }
                     }
                     if (token.get()) throw InterruptedIOException("刷新已停止")
@@ -148,7 +148,8 @@ class SyncService : Service() {
                 if (batchWaiting) {
                     batchWaiting = false
                     if (result != null && !cancelled && error == null) {
-                        val eligible = result!!.filter { it.available && it.skipReason.isEmpty() }
+                        val selected = settings.load()
+                        val eligible = result!!.filter { it.available && it.skipReason.isEmpty() && (!selected.textOnly || it.hasText) && selected.rules.rejection(it) == null }
                         skipped = result!!.size - eligible.size; batchIds = eligible.map { it.id }.toSet()
                         if (eligible.isEmpty()) queue.batch(emptyList()) else pendingBatchIndexRecords = eligible
                     } else preparationError = if (cancelled) "刷新已停止，批量同步未开始" else "批量同步未开始：${message(error ?: IllegalStateException("刷新失败"))}"
@@ -193,6 +194,10 @@ class SyncService : Service() {
                 val dav = WebDav(config, token)
                 batchIndexAbort = { dav.abort() }
                 TransferGate.manual {
+                    if (config.textOnly) {
+                        needed += records.filter { it.hasText }.map { it.id }
+                        return@manual
+                    }
                     // The first lookup fetches the complete index; subsequent lookups are in-memory.
                     NetworkRetry.run(token, onRetry = { attempt, e ->
                         trace.append("[索引重试] ${e.javaClass.simpleName}；第 ${attempt + 1} 次尝试")
@@ -281,6 +286,7 @@ class SyncService : Service() {
                     check(config!!.configured) { "请先配置 WebDAV / NAS" }
                     val r = store.recording(ticket.id) ?: error("此条录音已不在本地清单，请刷新后重试")
                     recording = r
+                    config!!.rules.rejection(r, manual = ticket.manual)?.let { error(it) }
                     check(r.available && r.skipReason.isEmpty()) { r.skipReason.ifEmpty { "源录音暂不可用，请刷新后重试" } }
                     val network = getSystemService(ConnectivityManager::class.java)
                     val capabilities = network.getNetworkCapabilities(network.activeNetwork)
@@ -302,7 +308,7 @@ class SyncService : Service() {
                             val notes = WebDav(config!!.obsidianConfig, ticket.cancelled, diagnostic)
                             ticket.abort = { client.abort(); notes.abort() }
                             mark = store.mark(config!!.destination, r.id)
-                            Operation.currentWasSynced = store.state(r, mark, config!!.obsidianDestination) == "已同步"
+                            Operation.currentWasSynced = store.state(r, mark, config!!.obsidianDestination, config!!.textOnly) == "已同步"
                             val destinationKey = "${config!!.destination}\n${config!!.obsidianDestination}"
                             val ensurePrepared = {
                                 if (preparedDestination != destinationKey) {

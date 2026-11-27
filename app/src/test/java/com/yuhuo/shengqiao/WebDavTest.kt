@@ -26,7 +26,9 @@ class WebDavTest {
             assertEquals("Basic dXNlcjpwYXNz", put.getHeader("Authorization"))
             val move = server.takeRequest()
             assertEquals("MOVE", move.method); assertTrue(move.getHeader("Destination")!!.endsWith("/abc/audio.mp3"))
-            assertEquals("HEAD", server.takeRequest().method)
+            val verify = server.takeRequest()
+            assertEquals("HEAD", verify.method)
+            assertEquals("identity", verify.getHeader("Accept-Encoding"))
         }
     }
     @Test fun `redirect does not forward credentials to a different server`() {

@@ -13,10 +13,11 @@ import javax.crypto.spec.GCMParameterSpec
 
 data class DavConfig(val url: String = "", val user: String = "", val password: String = "",
                      val folder: String = "/shengqiao", val allowHttp: Boolean = false, val wifiOnly: Boolean = true,
-                     val obsidianFolder: String = "/obsidian/小米录音") {
-    val destination: String get() = hash(url.trimEnd('/') + "\n" + user + "\n" + folder.trim('/'))
+                     val obsidianFolder: String = "/obsidian/小米录音", val textOnly: Boolean = false,
+                     val rules: SyncRules = SyncRules()) {
+    val destination: String get() = if (textOnly) hash("text-only\n" + obsidianDestination) else hash(url.trimEnd('/') + "\n" + user + "\n" + folder.trim('/'))
     val configured: Boolean get() = url.isNotBlank()
-    val obsidianConfig: DavConfig get() = copy(folder = obsidianFolder)
+    val obsidianConfig: DavConfig get() = copy(folder = obsidianFolder, textOnly = false)
     val obsidianDestination: String get() = obsidianConfig.destination
 }
 
@@ -33,7 +34,7 @@ class Settings(private val context: Context) {
         }.generateKey()
     }
     fun load(): DavConfig {
-        val encrypted = prefs.getString("dav", null) ?: return DavConfig()
+        val encrypted = prefs.getString("dav", null) ?: return DavConfig(textOnly = true, rules = SyncRules(java.time.LocalDate.now().toString()))
         val bytes = Base64.decode(encrypted, Base64.NO_WRAP)
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(128, bytes.copyOfRange(0, 12)))
@@ -42,13 +43,13 @@ class Settings(private val context: Context) {
         return DavConfig(o.optString("url"), o.optString("user"), o.optString("password"),
             if (configured) o.optString("folder", "/shengqiao") else "/shengqiao",
             o.optBoolean("allowHttp"), o.optBoolean("wifiOnly", true),
-            o.optString("obsidianFolder", "/obsidian/小米录音"))
+            o.optString("obsidianFolder", "/obsidian/小米录音"), o.optBoolean("textOnly", false), SyncRules.read(o.optJSONObject("rules")))
     }
     fun save(config: DavConfig) {
         val o = JSONObject().put("url", config.url).put("user", config.user)
             .put("password", config.password).put("folder", config.folder)
             .put("allowHttp", config.allowHttp).put("wifiOnly", config.wifiOnly)
-            .put("obsidianFolder", config.obsidianFolder)
+            .put("obsidianFolder", config.obsidianFolder).put("textOnly", config.textOnly).put("rules", config.rules.json())
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, key())
         val data = cipher.iv + cipher.doFinal(o.toString().toByteArray(Charsets.UTF_8))

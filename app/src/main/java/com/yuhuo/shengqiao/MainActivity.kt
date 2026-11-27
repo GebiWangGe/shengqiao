@@ -2,6 +2,8 @@ package com.yuhuo.shengqiao
 
 import android.Manifest
 import android.app.Activity
+import android.app.DatePickerDialog
+import java.time.LocalDate
 import android.app.AlertDialog
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -412,7 +414,7 @@ class MainActivity : Activity() {
                 val loaded = if (priorStamp != stamp) store.recordings() else priorRecords
                 val loadedMarks = store.marks(loadedConfig.destination)
                 val states = loaded.associate {
-                    it.id to syncDisplayState(it, loadedMarks[it.id] ?: SyncMark(), loadedConfig.obsidianDestination)
+                    it.id to syncDisplayState(it, loadedMarks[it.id] ?: SyncMark(), loadedConfig)
                 }
                 runOnUiThread {
                     if (isDestroyed || isFinishing) return@runOnUiThread
@@ -438,8 +440,9 @@ class MainActivity : Activity() {
 
     private fun TextView.updateText(value: String) { if (text.toString() != value) text = value }
 
-    private fun syncDisplayState(r: Recording, mark: SyncMark, obsidianDestination: String): String {
-        val state = store.state(r, mark, obsidianDestination)
+    private fun syncDisplayState(r: Recording, mark: SyncMark, config: DavConfig): String {
+        config.rules.rejection(r)?.let { return it }
+        val state = store.state(r, mark, config.obsidianDestination, config.textOnly)
         return if (Operation.sync.busy && Operation.currentId == r.id && Operation.currentWasSynced &&
             state != "已同步" && state != "同步失败" && r.available && r.skipReason.isEmpty()) "已同步" else state
     }
@@ -609,7 +612,7 @@ class MainActivity : Activity() {
     private fun renderDetailTask(r: Recording, mark: SyncMark) {
         val active = Operation.sync.running && Operation.currentId == r.id
         val queued = r.id in Operation.queuedIds
-        val state = syncDisplayState(r, mark, config.obsidianDestination)
+        val state = syncDisplayState(r, mark, config)
         val failed = Operation.results[r.id]?.failed == true
         val buttonLabel = when {
                 active -> "同步中"
@@ -644,7 +647,7 @@ class MainActivity : Activity() {
                 detailReadPending = false
                 if (!isDestroyed && page == "detail" && detailId == id && pair != null) {
                     marks = marks + (id to pair.second)
-                    val state = syncDisplayState(pair.first, pair.second, config.obsidianDestination)
+                    val state = syncDisplayState(pair.first, pair.second, config)
                     if (displayStates[id] != state) {
                         displayStates = displayStates + (id to state)
                         listDirty = true
@@ -685,7 +688,6 @@ class MainActivity : Activity() {
         }
         entry("同步服务器", if (config.configured) "已配置 WebDAV · 管理目录与连接" else "尚未配置 WebDAV", "server") { serverSettingsPage() }
         entry("自动同步", if (AutoSync.enabled(this)) "已开启 · 管理同步与网络条件" else "已关闭 · 管理同步与网络条件", "auto") { autoSettingsPage() }
-        entry("应用更新", "当前版本 ${BuildConfig.VERSION_NAME} · 手动检查更新", "update") { updateSettingsPage() }
         entry("读取授权", if (BridgeClient.ready()) "读取服务已就绪" else "需要连接无线调试", "access") { accessSettingsPage() }
         content.add(text("声桥 ${BuildConfig.VERSION_NAME}", 11f, muted).apply { gravity = Gravity.CENTER }, top = 24)
         shell.add(ScrollView(this).apply { addView(content) }, height = 0, weight = 1f, top = 8)
@@ -740,16 +742,47 @@ class MainActivity : Activity() {
         val url = input("WebDAV 地址", config.url, "https://nas.example.com/dav/")
         val user = input("账号", config.user, "WebDAV 用户名，可留空匿名访问")
         val password = input("密码 / 应用专用密码", config.password, "仅加密保存在本机", true)
+        val textOnly = CheckBox(this).apply {
+            text = "仅同步文本（每通一份 Markdown，含总结和转写）"
+            isChecked = config.textOnly
+        }
+        form.add(textOnly, top = 12)
         val folder = input("主同步目录", config.folder, "/shengqiao")
         val obsidianFolder = input("Obsidian 转写目录", config.obsidianFolder, "/obsidian/小米录音")
         form.add(text("两个目录均相对于上面的 WebDAV 根目录，自动创建。Markdown 按录音创建月份归档，例如：\n/obsidian/小米录音/202610/10.13客满沟通会.md", 12f, muted), top = 8)
         val http = CheckBox(this).apply { text = "允许 HTTP（未加密，适用于可信内网）"; isChecked = config.allowHttp }
         form.add(http, top = 10)
-        form.add(text("主目录保存音频、TXT、时间轴 JSON 和完成标记；Obsidian 目录另存 Markdown 转写，改名时同步移动原笔记。", 12f, muted), top = 8)
+        form.add(text("仅文本模式将总结和转写保存到 Obsidian 转写目录。关闭后，主同步目录还会接收音频与转写文件。", 12f, muted), top = 8)
         val result = text("", 13f, blue).apply { tag = "connection-report"; setTextIsSelectable(true) }
         fun candidate(): DavConfig = DavConfig(url.text.toString().trim(), user.text.toString(), password.text.toString(),
             folder.text.toString().trim().ifBlank { "/shengqiao" }, http.isChecked, config.wifiOnly,
-            obsidianFolder.text.toString().trim().ifBlank { "/obsidian/小米录音" })
+            obsidianFolder.text.toString().trim().ifBlank { "/obsidian/小米录音" }, textOnly.isChecked)
+        var selectedDate = config.rules.start.ifEmpty { LocalDate.now().toString() }
+        lateinit var dateButton: Button
+        dateButton = button("同步起始日期（含当天）  $selectedDate") {
+            val day = LocalDate.parse(selectedDate)
+            DatePickerDialog(this, { _, y, m, d ->
+                selectedDate = LocalDate.of(y, m + 1, d).toString()
+                dateButton.text = "同步起始日期（含当天）  $selectedDate"
+            }, day.year, day.monthValue - 1, day.dayOfMonth).show()
+        }
+        form.add(dateButton, top = 12)
+        val exclude = input("排除 · 标题关键词", config.rules.keywords.excluded, "多个词用逗号分隔")
+        val include = input("包含 · 标题关键词", config.rules.keywords.titles, "例如：项目组，供应商")
+        val summaryWords = input("包含 · 总结关键词", config.rules.keywords.summaries, "例如：报价，合同")
+        form.add(text("排除优先。两项包含条件中任一关键词命中即可；都留空时接受所有符合日期的录音。", 12f, muted))
+        fun selection(): SyncRules = config.rules.edited(selectedDate, KeywordRules(
+            exclude.text.toString(), include.text.toString(), summaryWords.text.toString()), System.currentTimeMillis())
+        form.add(button("预览筛选结果") {
+            val rules = selection()
+            val rows = records.filter { it.available }.map { r ->
+                val reason = rules.rejection(r) ?: if (textOnly.isChecked && !r.hasText) "等待系统生成文本" else null
+                r.title + "  ·  " + (reason ?: "会同步：" + (rules.keywords.inclusion(r) ?: "符合日期和排除规则"))
+            }
+            if (rows.isEmpty()) toast("请先刷新录音列表，再预览")
+            else AlertDialog.Builder(this).setTitle("预览 · 共 ${rows.size} 条")
+                .setItems(rows.toTypedArray(), null).setPositiveButton("关闭", null).show()
+        }, top = 8)
         var testing = false
         lateinit var testButton: Button
         lateinit var saveButton: Button
@@ -765,22 +798,26 @@ class MainActivity : Activity() {
             result.text = "检测中：准备主目录与 Obsidian 目录…"
             worker.execute {
                 var stage = "主同步目录"
-                val reports = linkedMapOf("主同步目录" to "待检测", "Obsidian 转写目录" to "待检测")
+                val reports = linkedMapOf<String, String>()
+                if (!value.textOnly) reports["主同步目录"] = "待检测"
+                reports["Obsidian 转写目录"] = "待检测"
                 fun show(title: String) {
                     val snapshot = "$title\n\n" + reports.entries.joinToString("\n\n") { "${it.key}\n${it.value}" }
                     runOnUiThread { result.text = snapshot }
                 }
                 try {
-                    trace.append("目标：主同步目录")
-                    WebDav(value, diagnostic = trace::append).also { activeTest = it }.testConnection {
-                        reports["主同步目录"] = it; show("检测中：主同步目录")
+                    if (!value.textOnly) {
+                        trace.append("目标：主同步目录")
+                        WebDav(value, diagnostic = trace::append).also { activeTest = it }.testConnection {
+                            reports["主同步目录"] = it; show("检测中：主同步目录")
+                        }
                     }
                     stage = "Obsidian 转写目录"
                     trace.append("目标：Obsidian 转写目录")
                     WebDav(value.obsidianConfig, diagnostic = trace::append).also { activeTest = it }.testConnection {
                         reports["Obsidian 转写目录"] = it; show("检测中：Obsidian 转写目录")
                     }
-                    show("连接成功：两个目录各阶段均通过")
+                    show(if (value.textOnly) "连接成功：文本目录各阶段均通过" else "连接成功：两个目录各阶段均通过")
                 } catch (e: Exception) {
                     if (reports["Obsidian 转写目录"] == "待检测") reports["Obsidian 转写目录"] = "未执行（主目录检测未通过）"
                     show("连接失败：$stage")
@@ -800,8 +837,19 @@ class MainActivity : Activity() {
         saveButton = button("保存配置", true) {
             if (Operation.sync.busy) { toast("请等待当前同步结束"); return@button }
             try {
-                val value = candidate(); WebDav(value); WebDav(value.obsidianConfig); AutoSync.cancelForManual(); settings.save(value); configEpoch++; config = value
-                toast("配置已保存"); settingsPage()
+                val value = candidate().copy(rules = selection())
+                WebDav(value); WebDav(value.obsidianConfig)
+                fun saveSelection() {
+                    AutoSync.cancelForManual(); settings.save(value); configEpoch++; config = value
+                    toast("配置已保存"); settingsPage()
+                }
+                if (config.rules.start.isNotEmpty() && selectedDate < config.rules.start) {
+                    val extra = records.count { it.available && config.rules.rejection(it) != null &&
+                        value.rules.rejection(it) == null && (!value.textOnly || it.hasText) }
+                    AlertDialog.Builder(this).setTitle("扩大同步日期范围？")
+                        .setMessage("按目前已刷新的清单，将新增 $extra 条符合条件的录音。确认后生效。")
+                        .setNegativeButton("取消", null).setPositiveButton("确认保存") { _, _ -> saveSelection() }.show()
+                } else saveSelection()
             } catch (e: Exception) { result.text = e.message }
         }
         form.add(saveButton, top = 12)
@@ -1052,11 +1100,24 @@ class MainActivity : Activity() {
                 toast("启动命令已复制")
             }.setNegativeButton("关闭", null).show()
     }
-    private fun start(action: String, id: String? = null) {
+    private fun start(action: String, id: String? = null, confirmed: Boolean = false) {
         if (action == "scan" && Operation.scan.busy) { toast("正在刷新录音"); return }
         if (action == "sync" && id == null && Operation.sync.busy) { toast("批量同步正在进行；可以在详情优先同步单条"); return }
         if (!BridgeClient.ready()) { pendingAction = action to id; connectRecorder(); return }
         if (action == "sync" && !config.configured) { serverSettingsPage(); toast("请先配置 WebDAV"); return }
+        if (action == "sync" && id != null && !confirmed) {
+            val r = records.firstOrNull { it.id == id } ?: store.recording(id)
+            if (r != null) {
+                val blocked = config.rules.rejection(r, manual = true)
+                if (blocked != null) { toast(blocked); return }
+                config.rules.rejection(r)?.let { reason ->
+                    AlertDialog.Builder(this).setTitle("单独补传此条录音？")
+                        .setMessage("${r.title} · $reason")
+                        .setNegativeButton("取消", null).setPositiveButton("补传此条") { _, _ -> start(action, id, true) }.show()
+                    return
+                }
+            }
+        }
         if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 101)
         Operation.prepare(action, id)

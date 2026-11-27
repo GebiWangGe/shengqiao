@@ -43,12 +43,12 @@ class AutoSyncJobService : JobService() {
                 SyncDependencies.store(this).use { store ->
                     val previous = store.recordings()
                     val loaded = RecorderSnapshot.load(bridge, previous, SyncDependencies.directory(this))
-                    val verified = RecordingScanner.verify(loaded.snapshot.recordings, previous, bridge, task.cancelled, loaded.cached) { _, _ -> }
+                    val verified = if (config.textOnly) loaded.snapshot.recordings else RecordingScanner.verify(loaded.snapshot.recordings, previous, bridge, task.cancelled, loaded.cached) { _, _ -> }
                     if (task.cancelled.get()) throw InterruptedIOException("任务已让位手动操作")
                     val canonical = store.replaceSnapshot(Snapshot(verified, loaded.snapshot.orphanSentences, loaded.snapshot.deleted))
                     settings.info("lastScan", System.currentTimeMillis().toString())
                     val marks = store.marks(config.destination)
-                    val pending = canonical.filter { it.available && it.skipReason.isEmpty() && store.state(it, marks[it.id] ?: SyncMark(), config.obsidianDestination) != "已同步" }
+                    val pending = canonical.filter { it.available && it.skipReason.isEmpty() && (!config.textOnly || it.hasText) && config.rules.rejection(it) == null && store.state(it, marks[it.id] ?: SyncMark(), config.obsidianDestination, config.textOnly) != "已同步" }
                     if (pending.isEmpty()) result = "没有增量，无需上传（未访问 WebDAV）"
                     else {
                         var success = 0; var failures = 0
