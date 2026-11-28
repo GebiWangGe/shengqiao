@@ -56,15 +56,12 @@ class RecorderBridgeService(private val allowedUid: Int? = null) : IRecorderBrid
                         .invoke(service, out, null, source, 3, null, null, false, false, false, false, null)
                 }
                 val json = File(metadataPath)
-                check(target.length() > 1024 && json.isFile && json.lastModified() >= started - 2000) {
+                check(target.length() > 0 && json.isFile && json.lastModified() >= started - 2000) {
                     "录音机未生成新的转写快照；系统版本可能需要适配"
                 }
                 check(json.length() in 2..128L * 1024 * 1024) { "转写快照大小异常，已停止读取" }
-                // Validate shape before the app replaces its previous local snapshot.
-                json.inputStream().bufferedReader().use { reader ->
-                    val root = JSONObject(reader.readText())
-                    check(root.has("mRecordFileList") && root.has("sentenceList")) { "转写导出格式不兼容" }
-                }
+                // Validate shape via streaming reader so large exports never bloat the shell heap.
+                check(com.yuhuo.shengqiao.data.MetadataParser.hasRequiredKeys(json)) { "转写导出格式不兼容" }
                 ParcelFileDescriptor.open(json, ParcelFileDescriptor.MODE_READ_ONLY).also { json.delete() }
             } catch (e: InvocationTargetException) {
                 throw IllegalStateException(e.targetException.message ?: "系统备份导出失败")

@@ -45,7 +45,7 @@ class SyncService : Service() {
     private var batchIndexing = false
     private var batchIndexCancelled = AtomicBoolean(false)
     @Volatile private var batchIndexAbort: (() -> Unit)? = null
-    private var pendingBatchIndexRecords: List<Recording>? = null
+    private var pendingBatchIndexIds: List<String>? = null
     private var batchIds: Set<String>? = null
     private var batchIndexHits = 0
     private var batchIndexQueued = 0
@@ -58,10 +58,10 @@ class SyncService : Service() {
     private var indexWarning = ""
     private val outcomes = linkedMapOf<String, Outcome>()
     private val requestedDuringScan = mutableSetOf<String>()
-    private val uploadedVersions = mutableMapOf<String, Recording>()
-    private val refreshedVersions = mutableMapOf<String, Recording>()
+    private val uploadedVersions = mutableMapOf<String, String>()
+    private val refreshedVersions = mutableMapOf<String, String>()
     private data class Outcome(val success: Boolean, val missing: Boolean = false, val message: String = "",
-                               val record: Recording? = null, val stale: Boolean = false)
+                               val version: String = "", val stale: Boolean = false)
 
     override fun onBind(intent: Intent?) = null
     override fun onCreate() {
@@ -88,7 +88,7 @@ class SyncService : Service() {
                     batchIndexHits = 0; batchIndexQueued = 0
                     remoteIndex = RemoteSyncIndex(deferWrites = true)
                     preparedDestination = ""; indexFlushStarted = false; indexFlushAttempted = false; indexWarning = ""
-                    batchIndexing = false; batchIndexCancelled = AtomicBoolean(false); pendingBatchIndexRecords = null
+                    batchIndexing = false; batchIndexCancelled = AtomicBoolean(false); pendingBatchIndexIds = null
                 }
                 if (id == null) {
                     if (!batchWaiting && batchIds == null) {
@@ -118,26 +118,48 @@ class SyncService : Service() {
         scanState(TaskState(running = true, message = "正在准备刷新录音…"))
         trace.append("[刷新] 开始独立扫描")
         scanner.execute {
-            var result: List<Recording>? = null
+            var outcome: ScanOutcome? = null
             var error: Exception? = null
             try {
+                val directory = SyncDependencies.directory(this)
                 SyncDependencies.store(this).use { store ->
                     post { scanState(Operation.scan.copy(message = "正在导出本机录音与转写…")) }
                     val bridge = SyncDependencies.bridge()
-                    val previous = store.recordings()
-                    val loaded = RecorderSnapshot.load(bridge, previous, SyncDependencies.directory(this))
-                    val snapshot = loaded.snapshot
-                    val verified = RecordingScanner.verify(snapshot.recordings, previous, bridge, token, loaded.cached) { index, total ->
-                        post { scanState(Operation.scan.copy(message = "刷新本地录音状态 $index/$total")) }
+                    val previousHeaders = store.recordingHeaders()
+                    val exported = RecorderSnapshot.exportToFile(bridge, directory)
+                    try {
+                        val file = exported.file
+                        val orphanSentences: Int
+                        if (file != null) {
+                            MetadataParser.stage(file, directory, token).use { staged ->
+                                val verified = RecordingScanner.verify(staged.headers, previousHeaders, bridge, token, exported.cached) { index, total ->
+                                    post { scanState(Operation.scan.copy(message = "刷新本地录音状态 $index/$total")) }
+                                }
+                                if (token.get()) throw InterruptedIOException("刷新已停止")
+                                check(BridgeClient.alive(bridge)) { "读取服务已断开，保留上次本地列表" }
+                                outcome = store.replaceSnapshotStreaming(staged, verified)
+                                orphanSentences = staged.orphanSentences
+                            }
+                            exported.commit(directory)
+                        } else {
+                            val verified = RecordingScanner.verify(previousHeaders, previousHeaders, bridge, token, true) { index, total ->
+                                post { scanState(Operation.scan.copy(message = "刷新本地录音状态 $index/$total")) }
+                            }
+                            if (token.get()) throw InterruptedIOException("刷新已停止")
+                            check(BridgeClient.alive(bridge)) { "读取服务已断开，保留上次本地列表" }
+                            outcome = store.updateVerifiedHeaders(verified)
+                            orphanSentences = 0
+                        }
+                        val summary = outcome!!
+                        settings.info("lastScan", System.currentTimeMillis().toString())
+                        settings.info("scanNote", "${summary.totalCount} 条录音 · ${summary.transcribedCount} 条有转写" +
+                            (if (summary.deferredCount > 0) " · ${summary.deferredCount} 条暂缓" else "") +
+                            (if (exported.cached) " · 使用上次清单，新录音 / 新转写待录制结束后刷新" else "") +
+                            (if (orphanSentences > 0) " · $orphanSentences 条转写片段待配对" else ""))
+                    } catch (e: Throwable) {
+                        exported.cleanup()
+                        throw e
                     }
-                    if (token.get()) throw InterruptedIOException("刷新已停止")
-                    check(BridgeClient.alive(bridge)) { "读取服务已断开，保留上次本地列表" }
-                    result = store.replaceSnapshot(Snapshot(verified, snapshot.orphanSentences, snapshot.deleted))
-                    settings.info("lastScan", System.currentTimeMillis().toString())
-                    settings.info("scanNote", "${result!!.size} 条录音 · ${result!!.count { it.transcript.isNotBlank() }} 条有转写" +
-                        (if (verified.any { it.skipReason.isNotEmpty() }) " · ${verified.count { it.skipReason.isNotEmpty() }} 条暂缓" else "") +
-                        (if (loaded.cached) " · 使用上次清单，新录音 / 新转写待录制结束后刷新" else "") +
-                        (if (snapshot.orphanSentences > 0) " · ${snapshot.orphanSentences} 条转写片段待配对" else ""))
                 }
             } catch (e: Exception) { error = e }
             post {
@@ -147,18 +169,19 @@ class SyncService : Service() {
                 scanState(state); complete("scan", state); trace.append("[刷新] ${state.message}")
                 if (batchWaiting) {
                     batchWaiting = false
-                    if (result != null && !cancelled && error == null) {
-                        val eligible = result!!.filter { it.available && it.skipReason.isEmpty() }
-                        skipped = result!!.size - eligible.size; batchIds = eligible.map { it.id }.toSet()
-                        if (eligible.isEmpty()) queue.batch(emptyList()) else pendingBatchIndexRecords = eligible
+                    if (outcome != null && !cancelled && error == null) {
+                        val eligible = outcome!!.eligibleIds
+                        skipped = outcome!!.totalCount - eligible.size; batchIds = eligible.toSet()
+                        if (eligible.isEmpty()) queue.batch(emptyList()) else pendingBatchIndexIds = eligible
                     } else preparationError = if (cancelled) "刷新已停止，批量同步未开始" else "批量同步未开始：${message(error ?: IllegalStateException("刷新失败"))}"
                 }
                 // Include content arriving after a manual upload began during this scan.
-                val fresh = result.orEmpty().associateBy { it.id }
+                val fresh = outcome?.fingerprints.orEmpty()
                 requestedDuringScan.forEach { id ->
                     val prior = uploadedVersions[id]
-                    if (queue.active?.id == id && fresh[id] != null) refreshedVersions[id] = fresh[id]!!
-                    if (prior != null && fresh[id] != null && fresh[id] != prior && queue.active?.id != id && id !in queue.pendingIds)
+                    val current = fresh[id]
+                    if (queue.active?.id == id && current != null) refreshedVersions[id] = current
+                    if (prior != null && current != null && current != prior && queue.active?.id != id && id !in queue.pendingIds)
                         queue.single(id)
                 }
                 requestedDuringScan.clear()
@@ -169,7 +192,7 @@ class SyncService : Service() {
     }
 
     /** Load the remote index once, repair local receipts for hits, and queue only actual deltas. */
-    private fun startBatchIndexFilter(records: List<Recording>) {
+    private fun startBatchIndexFilter(ids: List<String>) {
         batchIndexing = true
         batchIndexCancelled = AtomicBoolean(false)
         val token = batchIndexCancelled
@@ -196,13 +219,13 @@ class SyncService : Service() {
                     // The first lookup fetches the complete index; subsequent lookups are in-memory.
                     NetworkRetry.run(token, onRetry = { attempt, e ->
                         trace.append("[索引重试] ${e.javaClass.simpleName}；第 ${attempt + 1} 次尝试")
-                    }) { remoteIndex.entry(dav, records.first().id) }
+                    }) { remoteIndex.entry(dav, ids.first()) }
                     val bridge = SyncDependencies.bridge()
                     SyncDependencies.store(this).use { store ->
-                        for (snapshotRecord in records) {
+                        for (id in ids) {
                             if (token.get()) throw InterruptedIOException("同步已停止")
-                            val r = store.recording(snapshotRecord.id)
-                            if (r == null) { needed += snapshotRecord.id; continue }
+                            val r = store.recording(id)
+                            if (r == null) { needed += id; continue }
                             val mark = store.mark(config.destination, r.id)
                             val directory = mark.remoteId.ifBlank { r.id }
                             val entry = remoteIndex.entry(dav, r.id)
@@ -220,7 +243,7 @@ class SyncService : Service() {
                                 }
                                 val completed = remoteIndex.completedMark(entry, r, mark, directory, config.obsidianDestination)
                                 store.saveMark(config.destination, r.id, completed)
-                                hits += r.id to Outcome(true, r.transcript.isBlank(), record = r)
+                                hits += r.id to Outcome(true, r.transcript.isBlank(), version = recordingFingerprint(r))
                             } else {
                                 changedEntries++
                                 needed += r.id
@@ -256,10 +279,10 @@ class SyncService : Service() {
         if (queue.active != null) { publishQueue(); return }
         val ticket = queue.take()
         if (ticket == null) {
-            val batchRecords = pendingBatchIndexRecords
-            if (batchRecords != null) {
-                pendingBatchIndexRecords = null
-                startBatchIndexFilter(batchRecords)
+            val batchRecordIds = pendingBatchIndexIds
+            if (batchRecordIds != null) {
+                pendingBatchIndexIds = null
+                startBatchIndexFilter(batchRecordIds)
             } else finishUploads()
             return
         }
@@ -271,7 +294,9 @@ class SyncService : Service() {
             var result = Outcome(false, message = "同步未完成，请重试")
             var mark = SyncMark()
             var config: DavConfig? = null
-            var recording: Recording? = null
+            var recordingId = ""
+            var recordingTitle = ""
+            var recordingVersion = ""
             var stage = "准备同步"
             var networkFailure = ""
             try { SyncDependencies.store(this).use { store ->
@@ -280,7 +305,7 @@ class SyncService : Service() {
                     config = settings.load()
                     check(config!!.configured) { "请先配置 WebDAV / NAS" }
                     val r = store.recording(ticket.id) ?: error("此条录音已不在本地清单，请刷新后重试")
-                    recording = r
+                    recordingId = r.id; recordingTitle = r.title; recordingVersion = recordingFingerprint(r)
                     check(r.available && r.skipReason.isEmpty()) { r.skipReason.ifEmpty { "源录音暂不可用，请刷新后重试" } }
                     val network = getSystemService(ConnectivityManager::class.java)
                     val capabilities = network.getNetworkCapabilities(network.activeNetwork)
@@ -319,27 +344,29 @@ class SyncService : Service() {
                             }
                         }
                     }
-                    result = Outcome(true, r.transcript.isBlank(), record = r, stale = ticket.manual && store.recording(r.id) != r)
+                    val latestVersion = if (ticket.manual) store.recording(r.id)?.let(::recordingFingerprint) else null
+                    result = Outcome(true, r.transcript.isBlank(), version = recordingVersion,
+                        stale = ticket.manual && latestVersion != null && latestVersion != recordingVersion)
                 } catch (e: Exception) {
                     if (!ticket.cancelled.get()) {
-                        trace.append("[失败] ${recording?.title.orEmpty().take(80)}；阶段：$stage；${e.javaClass.simpleName}" +
+                        trace.append("[失败] ${recordingTitle.take(80)}；阶段：$stage；${e.javaClass.simpleName}" +
                             if (networkFailure.isNotEmpty()) "；$networkFailure" else "")
                     }
-                    if (!ticket.cancelled.get() && recording != null && config != null) {
-                        mark = store.mark(config!!.destination, recording!!.id)
-                        store.saveMark(config!!.destination, recording!!.id, mark.copy(error = message(e)))
+                    if (!ticket.cancelled.get() && recordingId.isNotEmpty() && config != null) {
+                        mark = store.mark(config!!.destination, recordingId)
+                        store.saveMark(config!!.destination, recordingId, mark.copy(error = message(e)))
                     }
-                    result = Outcome(false, message = message(e), record = recording)
+                    result = Outcome(false, message = message(e), version = recordingVersion)
                 }
-            } } catch (e: Exception) { result = Outcome(false, message = message(e), record = recording) }
+            } } catch (e: Exception) { result = Outcome(false, message = message(e), version = recordingVersion) }
             post {
                 ticket.abort = null
                 val preempted = ticket.preempted; val cancelled = ticket.cancelled.get()
                 queue.finish(ticket)
                 val refreshed = refreshedVersions.remove(ticket.id)
                 if (!cancelled) {
-                    result.record?.let { uploadedVersions[ticket.id] = it }
-                    if (result.stale || ticket.manual && refreshed != null && refreshed != result.record) {
+                    if (result.version.isNotEmpty()) uploadedVersions[ticket.id] = result.version
+                    if (result.stale || ticket.manual && refreshed != null && refreshed != result.version) {
                         queue.single(ticket.id); trace.append("[单条] 来源内容已更新，继续补同步最新版本")
                     } else {
                         outcomes[ticket.id] = result
@@ -397,7 +424,7 @@ class SyncService : Service() {
     private fun stopUploads() {
         batchWaiting = false; batchIds = null; syncStopped = true
         batchIndexCancelled.set(true); batchIndexAbort?.invoke(); batchIndexAbort = null
-        pendingBatchIndexRecords = null
+        pendingBatchIndexIds = null
         requestedDuringScan.clear(); refreshedVersions.clear()
         queue.stopAll(); Operation.queuedIds = emptySet(); Operation.manualIds = emptySet()
         syncState(Operation.sync.copy(message = "正在停止同步…")); pump()
@@ -421,7 +448,7 @@ class SyncService : Service() {
     private fun changed() = sendBroadcast(Intent("com.yuhuo.shengqiao.CHANGED").setPackage(packageName))
     private fun post(block: () -> Unit) { main.post { if (!destroyed) block() } }
     private fun stopIfIdle() {
-        if (Operation.scan.busy || Operation.sync.busy || queue.busy || batchWaiting || batchIndexing || pendingBatchIndexRecords != null) return
+        if (Operation.scan.busy || Operation.sync.busy || queue.busy || batchWaiting || batchIndexing || pendingBatchIndexIds != null) return
         settings.info("operationInProgress", "false")
         if (stopSelfResult(latestStartId)) {
             stopForeground(STOP_FOREGROUND_REMOVE); wakeLock?.let { if (it.isHeld) it.release() }; wakeLock = null
@@ -447,7 +474,7 @@ class SyncService : Service() {
     override fun onTimeout(startId: Int, fgsType: Int) { scanCancelled.set(true); stopUploads(); stopSelf() }
     override fun onDestroy() {
         destroyed = true; scanCancelled.set(true); batchIndexCancelled.set(true); batchIndexAbort?.invoke()
-        pendingBatchIndexRecords = null
+        pendingBatchIndexIds = null
         queue.stopAll(); scanner.shutdownNow(); uploader.shutdownNow()
         Operation.scan = Operation.scan.copy(running = false, starting = false)
         Operation.sync = Operation.sync.copy(running = false, starting = false, currentId = "")

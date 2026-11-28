@@ -24,9 +24,7 @@ class DavHttpException(val status: Int, val method: String, message: String) : I
 
 class WebDav(private val config: DavConfig, private val cancelled: AtomicBoolean = AtomicBoolean(false),
              private val diagnostic: (String) -> Unit = {}) {
-    private val client = OkHttpClient.Builder().connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(60, TimeUnit.SECONDS).writeTimeout(60, TimeUnit.SECONDS)
-        .followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false).build()
+    private val client = sharedClient
     private val base: String
     private val root: String
     private val authentication = DavAuthentication(config.user, config.password)
@@ -287,6 +285,10 @@ class WebDav(private val config: DavConfig, private val cancelled: AtomicBoolean
         }
     }
     companion object {
+        // Share one connection pool and dispatcher across uploads to prevent per-file pool leaks.
+        private val sharedClient = OkHttpClient.Builder().connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(60, TimeUnit.SECONDS).writeTimeout(60, TimeUnit.SECONDS)
+            .followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false).build()
         private fun displayPath(value: String): String = java.net.URLDecoder.decode(value.replace("+", "%2B"), "UTF-8")
             .replace('\n', ' ').replace('\r', ' ').take(180)
         fun encode(part: String): String = URLEncoder.encode(part, "UTF-8").replace("+", "%20")

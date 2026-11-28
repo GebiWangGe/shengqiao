@@ -91,6 +91,9 @@ class MainActivity : Activity() {
     private var records = emptyList<Recording>()
     private var visible = emptyList<Recording>()
     private var marks = emptyMap<String, SyncMark>()
+    private var transcriptLengths = emptyMap<String, Int>()
+    private var summaryIds = emptySet<String>()
+    private var lastSyncOverrideId = ""
     private var cacheScan: String? = null
     private var shownCompletion = ""
     private var config = DavConfig()
@@ -108,8 +111,9 @@ class MainActivity : Activity() {
     private var detailReadPending = false
     private var detailRefreshPending = false
     private data class RetainedList(val config: DavConfig, val records: List<Recording>, val marks: Map<String, SyncMark>,
-        val states: Map<String, String>, val stamp: String?)
-    override fun onRetainNonConfigurationInstance(): Any = RetainedList(config, records, marks, displayStates, cacheScan)
+        val states: Map<String, String>, val lengths: Map<String, Int>, val summaries: Set<String>, val stamp: String?)
+    override fun onRetainNonConfigurationInstance(): Any =
+        RetainedList(config, records, marks, displayStates, transcriptLengths, summaryIds, cacheScan)
     private val receiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             when (page) {
@@ -132,7 +136,8 @@ class MainActivity : Activity() {
         val retained = lastNonConfigurationInstance as? RetainedList
         if (retained != null) {
             config = retained.config; records = retained.records; marks = retained.marks
-            displayStates = retained.states; cacheScan = retained.stamp
+            displayStates = retained.states; transcriptLengths = retained.lengths
+            summaryIds = retained.summaries; cacheScan = retained.stamp
         } else config = runCatching { settings.load() }.getOrElse {
             toast("已保存的凭据无法解密，请重新配置 WebDAV"); DavConfig()
         }
@@ -338,7 +343,7 @@ class MainActivity : Activity() {
             divider = null; selector = ColorDrawable(Color.TRANSPARENT); setPadding(0, dp(8), 0, 0)
             clipToPadding = false
             adapter = recordingAdapter
-            setOnItemClickListener { _, _, position, _ -> detail(visible[position]) }
+            setOnItemClickListener { _, _, position, _ -> openDetail(visible[position]) }
         }
         val empty = text("点击“刷新录音”，读取手机里的录音与已有转写。", 14f, muted).apply {
             gravity = Gravity.CENTER; setPadding(dp(25), dp(28), dp(25), dp(28))
@@ -386,14 +391,27 @@ class MainActivity : Activity() {
                 status == "同步失败" -> danger
                 else -> blue
             })
-            val flags = if (r.transcript.isBlank()) "缺少转写" else "转写 ${r.transcript.length} 字符"
-            holder.flags.text = "$flags${if (r.summary.isNotBlank()) "  ·  有摘要" else ""}  ·  ${bytes(r.size)}"
+            val chars = transcriptLength(r)
+            val flags = if (chars == 0) "缺少转写" else "转写 $chars 字符"
+            holder.flags.text = "$flags${if (hasSummary(r)) "  ·  有摘要" else ""}  ·  ${bytes(r.size)}"
             // ListView delays item-click dispatch for its pressed-state animation. A child
             // click runs on release and is still cancelled when ListView intercepts a drag.
             // Rebind every time: a recycled card must open its current recording.
-            holder.root.setOnClickListener { detail(r) }
+            holder.root.setOnClickListener { openDetail(r) }
             return holder.root
         }
+    }
+
+    private fun transcriptLength(r: Recording): Int =
+        if (r.transcript.isNotBlank()) r.transcript.length else transcriptLengths[r.id] ?: 0
+
+    private fun hasSummary(r: Recording): Boolean = r.summary.isNotBlank() || r.id in summaryIds
+
+    private fun openDetail(r: Recording) {
+        val needsFull = (r.transcript.isEmpty() && transcriptLength(r) > 0) ||
+            (r.summary.isEmpty() && hasSummary(r)) || r.metadata.isEmpty()
+        val full = if (needsFull) runCatching { store.recording(r.id) }.getOrNull() ?: r else r
+        detail(full)
     }
 
     private fun refresh(reloadConfig: Boolean = false) {
@@ -404,22 +422,35 @@ class MainActivity : Activity() {
         refreshInFlight = true
         val loadConfig = pendingConfigReload; pendingConfigReload = false
         val epoch = configEpoch
-        val priorConfig = config; val priorRecords = records; val priorStamp = cacheScan
+        val priorConfig = config; val priorRecords = records; val priorMarks = marks
+        val priorStates = displayStates; val priorLengths = transcriptLengths
+        val priorSummaries = summaryIds; val priorStamp = cacheScan
+        val priorOverrideId = lastSyncOverrideId
         uiWorker.execute {
             try {
                 val loadedConfig = if (loadConfig) runCatching { settings.load() }.getOrDefault(priorConfig) else priorConfig
                 val stamp = settings.getInfo("lastScan")
-                val loaded = if (priorStamp != stamp) store.recordings() else priorRecords
                 val loadedMarks = store.marks(loadedConfig.destination)
-                val states = loaded.associate {
-                    it.id to syncDisplayState(it, loadedMarks[it.id] ?: SyncMark(), loadedConfig.obsidianDestination)
+                val currentOverrideId = if (Operation.sync.busy && Operation.currentWasSynced) Operation.currentId else ""
+                val needsReload = priorStamp != stamp || loadedMarks != priorMarks ||
+                    loadedConfig.obsidianDestination != priorConfig.obsidianDestination ||
+                    (priorRecords.isNotEmpty() && priorStates.isEmpty()) ||
+                    priorOverrideId != currentOverrideId
+                val snapshot = if (needsReload) {
+                    store.loadHomeSnapshot(loadedConfig.destination, loadedConfig.obsidianDestination, ::syncDisplayState)
+                } else {
+                    HomeSnapshot(priorRecords, loadedMarks, priorStates, priorLengths, priorSummaries)
                 }
                 runOnUiThread {
                     if (isDestroyed || isFinishing) return@runOnUiThread
                     refreshInFlight = false
                     if (epoch == configEpoch) {
-                        listDirty = listDirty || loaded !== records || loadedMarks != marks || states != displayStates
-                        config = loadedConfig; records = loaded; marks = loadedMarks; displayStates = states; cacheScan = stamp
+                        listDirty = listDirty || snapshot.records !== records || snapshot.marks != marks ||
+                            snapshot.states != displayStates || snapshot.transcriptLengths != transcriptLengths ||
+                            snapshot.summaryIds != summaryIds
+                        config = loadedConfig; records = snapshot.records; marks = snapshot.marks
+                        displayStates = snapshot.states; transcriptLengths = snapshot.transcriptLengths
+                        summaryIds = snapshot.summaryIds; lastSyncOverrideId = currentOverrideId; cacheScan = stamp
                         if (page == "home") {
                             renderHomeStatus()
                             if (listDirty) filterList()
@@ -449,7 +480,7 @@ class MainActivity : Activity() {
         status.updateText("${if (ready) "● 读取服务已就绪" else "○ 需要连接读取服务"}    ·    ${if (config.configured) "WebDAV 已配置" else "未配置 WebDAV"}")
         val completed = displayStates.values.count { it == "已同步" }
         summary.updateText(if (cacheScan == null) "正在读取本地录音…" else "${records.size} 条录音   ${completed} 条已同步")
-        val missing = records.count { it.transcript.isBlank() }
+        val missing = records.count { transcriptLength(it) == 0 }
         coverage.updateText(if (missing > 0) "$missing 条缺少转写 · 转写生成后可补同步" else "全部录音均有转写")
         coverage.visibility = if (cacheScan == null || records.isEmpty()) View.GONE else View.VISIBLE
         if (::list.isInitialized) (list.emptyView as? TextView)?.updateText(when {
