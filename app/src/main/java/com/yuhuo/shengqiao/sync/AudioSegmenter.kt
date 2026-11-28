@@ -65,7 +65,8 @@ internal object AudioSegmenter {
         maxDurationSeconds: Long,
         maxBytes: Long,
         workDir: File,
-        cancelled: AtomicBoolean = AtomicBoolean(false)
+        cancelled: AtomicBoolean = AtomicBoolean(false),
+        overlapSeconds: Long = 0L
     ): List<AudioChunk> {
         val ext = extension.lowercase().ifBlank { sourceFile.extension.lowercase().ifBlank { "mp3" } }
         val fileSize = sourceFile.length()
@@ -79,10 +80,11 @@ internal object AudioSegmenter {
                     mimeType(ext), ext, temporary = false))
             }
         }
+        val safeOverlap = overlapSeconds.coerceIn(0L, (maxDurationSeconds / 4L).coerceAtLeast(0L))
         return when (ext) {
-            "mp3" -> splitMp3(sourceFile, maxDurationSeconds, maxBytes, workDir, cancelled)
-            "wav" -> splitWav(sourceFile, maxDurationSeconds, maxBytes, workDir, cancelled)
-            "m4a", "aac", "mp4" -> splitM4a(sourceFile, maxDurationSeconds, maxBytes, workDir, cancelled)
+            "mp3" -> splitMp3(sourceFile, maxDurationSeconds, maxBytes, workDir, cancelled, safeOverlap)
+            "wav" -> splitWav(sourceFile, maxDurationSeconds, maxBytes, workDir, cancelled, safeOverlap)
+            "m4a", "aac", "mp4" -> splitM4a(sourceFile, maxDurationSeconds, maxBytes, workDir, cancelled, safeOverlap)
             else -> error("此录音格式（$ext）超出单次转写限制，暂不支持自动分段")
         }
     }
@@ -92,9 +94,11 @@ internal object AudioSegmenter {
         maxDurationSeconds: Long,
         maxBytes: Long,
         workDir: File,
-        cancelled: AtomicBoolean = AtomicBoolean(false)
+        cancelled: AtomicBoolean = AtomicBoolean(false),
+        overlapSeconds: Long = 0L
     ): List<AudioChunk> {
         val maxDurationMs = maxDurationSeconds * 1000.0
+        val overlapMs = overlapSeconds.coerceAtLeast(0L) * 1000.0
         val chunks = mutableListOf<AudioChunk>()
         var currentFile: File? = null
         var currentOut: BufferedOutputStream? = null
@@ -103,13 +107,28 @@ internal object AudioSegmenter {
         var totalDurationMs = 0.0
         var chunkStartMs = 0L
 
-        fun openNext() {
+        data class BufferedFrame(val bytes: ByteArray, val startMs: Double, val durationMs: Double)
+        val tailFrames = ArrayDeque<BufferedFrame>()
+        var tailDurationMs = 0.0
+
+        fun openNext(seedOverlap: Boolean) {
             val file = File(workDir, "chunk-${chunks.size}.mp3")
+            val out = BufferedOutputStream(FileOutputStream(file), 64 * 1024)
             currentFile = file
-            currentOut = BufferedOutputStream(FileOutputStream(file), 64 * 1024)
+            currentOut = out
             chunkBytes = 0L
             chunkDurationMs = 0.0
-            chunkStartMs = totalDurationMs.toLong()
+            if (seedOverlap && overlapMs > 0.0 && tailFrames.isNotEmpty()) {
+                chunkStartMs = tailFrames.first().startMs.toLong()
+                for (f in tailFrames) {
+                    if (chunkBytes + f.bytes.size > maxBytes / 2) break
+                    out.write(f.bytes)
+                    chunkBytes += f.bytes.size
+                    chunkDurationMs += f.durationMs
+                }
+            } else {
+                chunkStartMs = totalDurationMs.toLong()
+            }
         }
 
         fun closeCurrent() {
@@ -172,13 +191,23 @@ internal object AudioSegmenter {
                     val got = readFullyOrEof(input, frameBuffer, bodyLen)
                     if (got < bodyLen) break
 
-                    if (currentOut == null) openNext()
+                    if (currentOut == null) openNext(seedOverlap = false)
                     if (chunkBytes > 0 && (chunkBytes + frame.frameBytes > maxBytes || chunkDurationMs + frame.durationMs > maxDurationMs)) {
                         closeCurrent()
-                        openNext()
+                        openNext(seedOverlap = true)
                     }
                     currentOut!!.write(header, 0, 4)
                     currentOut!!.write(frameBuffer, 0, bodyLen)
+                    if (overlapMs > 0.0) {
+                        val copy = ByteArray(frame.frameBytes)
+                        System.arraycopy(header, 0, copy, 0, 4)
+                        System.arraycopy(frameBuffer, 0, copy, 4, bodyLen)
+                        tailFrames.addLast(BufferedFrame(copy, totalDurationMs, frame.durationMs))
+                        tailDurationMs += frame.durationMs
+                        while (tailFrames.size > 1 && tailDurationMs - tailFrames.first().durationMs >= overlapMs) {
+                            tailDurationMs -= tailFrames.removeFirst().durationMs
+                        }
+                    }
                     chunkBytes += frame.frameBytes
                     chunkDurationMs += frame.durationMs
                     totalDurationMs += frame.durationMs
@@ -206,13 +235,14 @@ internal object AudioSegmenter {
         maxDurationSeconds: Long,
         maxBytes: Long,
         workDir: File,
-        cancelled: AtomicBoolean = AtomicBoolean(false)
+        cancelled: AtomicBoolean = AtomicBoolean(false),
+        overlapSeconds: Long = 0L
     ): List<AudioChunk> {
         val chunks = mutableListOf<AudioChunk>()
         try {
-            FileInputStream(sourceFile).use { input ->
+            java.io.RandomAccessFile(sourceFile, "r").use { raf ->
                 val riff = ByteArray(12)
-                check(readFullyOrEof(input, riff, 12) == 12 &&
+                check(raf.read(riff) == 12 &&
                     String(riff, 0, 4, Charsets.US_ASCII) == "RIFF" &&
                     String(riff, 8, 4, Charsets.US_ASCII) == "WAVE") { "WAV 文件头无效" }
                 var audioFormat = 1
@@ -222,14 +252,15 @@ internal object AudioSegmenter {
                 var blockAlign = 2
                 var bitsPerSample = 16
                 var foundFmt = false
+                var dataStart = -1L
                 var dataSize = -1L
                 val chunkHead = ByteArray(8)
-                while (readFullyOrEof(input, chunkHead, 8) == 8) {
+                while (raf.read(chunkHead) == 8) {
                     val tag = String(chunkHead, 0, 4, Charsets.US_ASCII)
                     val len = ByteBuffer.wrap(chunkHead, 4, 4).order(ByteOrder.LITTLE_ENDIAN).int.toLong() and 0xFFFFFFFFL
                     if (tag == "fmt ") {
                         val fmt = ByteArray(len.toInt().coerceAtLeast(16))
-                        check(readFullyOrEof(input, fmt, len.toInt()) == len.toInt()) { "WAV 格式块不完整" }
+                        check(raf.read(fmt) == len.toInt()) { "WAV 格式块不完整" }
                         val buf = ByteBuffer.wrap(fmt).order(ByteOrder.LITTLE_ENDIAN)
                         audioFormat = buf.short.toInt() and 0xFFFF
                         channels = buf.short.toInt() and 0xFFFF
@@ -238,15 +269,16 @@ internal object AudioSegmenter {
                         blockAlign = buf.short.toInt() and 0xFFFF
                         bitsPerSample = buf.short.toInt() and 0xFFFF
                         foundFmt = true
-                        if (len % 2L == 1L) skipExact(input, 1)
+                        if (len % 2L == 1L) raf.seek(raf.filePointer + 1)
                     } else if (tag == "data") {
+                        dataStart = raf.filePointer
                         dataSize = len
                         break
                     } else {
-                        skipExact(input, len + (len % 2L))
+                        raf.seek(raf.filePointer + len + (len % 2L))
                     }
                 }
-                check(foundFmt && audioFormat == 1 && byteRate > 0 && blockAlign > 0 && dataSize > 0) {
+                check(foundFmt && audioFormat == 1 && byteRate > 0 && blockAlign > 0 && dataStart >= 0 && dataSize > 0) {
                     "仅支持标准 PCM WAV 分段"
                 }
                 val totalDurationMs = dataSize * 1000L / byteRate
@@ -256,12 +288,15 @@ internal object AudioSegmenter {
                 val maxChunkData = minOf(maxBytes - 44L, byteRate.toLong() * maxDurationSeconds)
                     .let { (it / blockAlign) * blockAlign }
                 check(maxChunkData >= blockAlign) { "WAV 分段大小限制无效" }
-                var remaining = dataSize
+                val overlapBytes = (byteRate.toLong() * overlapSeconds.coerceAtLeast(0L))
+                    .coerceAtMost(maxChunkData / 3L)
+                    .let { (it / blockAlign) * blockAlign }
                 var offsetBytes = 0L
                 val ioBuf = ByteArray(64 * 1024)
-                while (remaining > 0) {
+                while (offsetBytes < dataSize) {
                     if (cancelled.get()) throw InterruptedIOException("远程转写已停止")
-                    val partSize = minOf(remaining, maxChunkData)
+                    val partSize = minOf(dataSize - offsetBytes, maxChunkData)
+                    raf.seek(dataStart + offsetBytes)
                     val outFile = File(workDir, "chunk-${chunks.size}.wav")
                     BufferedOutputStream(FileOutputStream(outFile), 64 * 1024).use { out ->
                         val header = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN).apply {
@@ -282,7 +317,7 @@ internal object AudioSegmenter {
                         var left = partSize
                         while (left > 0) {
                             if (cancelled.get()) throw InterruptedIOException("远程转写已停止")
-                            val n = input.read(ioBuf, 0, minOf(ioBuf.size.toLong(), left).toInt())
+                            val n = raf.read(ioBuf, 0, minOf(ioBuf.size.toLong(), left).toInt())
                             if (n < 0) break
                             out.write(ioBuf, 0, n)
                             left -= n
@@ -290,8 +325,9 @@ internal object AudioSegmenter {
                     }
                     chunks += AudioChunk(outFile, offsetBytes * 1000L / byteRate, partSize * 1000L / byteRate,
                         "audio/wav", "wav", temporary = true)
-                    offsetBytes += partSize
-                    remaining -= partSize
+                    val endBytes = offsetBytes + partSize
+                    if (endBytes >= dataSize) break
+                    offsetBytes = (endBytes - overlapBytes).coerceAtLeast(offsetBytes + blockAlign)
                 }
             }
         } catch (e: Throwable) {
@@ -306,7 +342,8 @@ internal object AudioSegmenter {
         maxDurationSeconds: Long,
         maxBytes: Long,
         workDir: File,
-        cancelled: AtomicBoolean
+        cancelled: AtomicBoolean,
+        overlapSeconds: Long = 0L
     ): List<AudioChunk> {
         val extractor = MediaExtractor()
         val chunks = mutableListOf<AudioChunk>()
@@ -326,6 +363,7 @@ internal object AudioSegmenter {
             extractor.selectTrack(trackIndex)
 
             val maxDurationUs = maxDurationSeconds * 1_000_000L
+            val overlapUs = overlapSeconds.coerceAtLeast(0L) * 1_000_000L
             // Reserve 5% overhead for MP4/M4A moov box framing.
             val safeByteLimit = (maxBytes * 95L) / 100L
             val bufferSize = if (format.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE)) {
@@ -372,7 +410,19 @@ internal object AudioSegmenter {
                 val ptsUs = extractor.sampleTime.coerceAtLeast(0L)
                 if (muxer == null) openMuxer(ptsUs)
                 if (chunkBytes > 0 && (chunkBytes + sampleSize > safeByteLimit || ptsUs - chunkStartUs >= maxDurationUs)) {
+                    val splitPts = ptsUs
+                    val prevStart = chunkStartUs
                     closeMuxer()
+                    if (overlapUs > 0L) {
+                        val targetUs = (splitPts - overlapUs).coerceAtLeast(prevStart + 1_000_000L)
+                        extractor.seekTo(targetUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+                        val rewoundPts = extractor.sampleTime.coerceAtLeast(0L)
+                        if (rewoundPts > prevStart && rewoundPts < splitPts) {
+                            openMuxer(rewoundPts)
+                            continue
+                        }
+                        extractor.seekTo(splitPts, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
+                    }
                     openMuxer(ptsUs)
                 }
                 info.offset = 0

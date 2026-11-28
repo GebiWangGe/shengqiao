@@ -20,7 +20,18 @@ enum class TranscriptionProvider(
         maxDurationSeconds = 450,
         maxBytes = 45L * 1024 * 1024,
         supportsVerbose = true,
-        description = "国内直连，默认使用 asr-1.0 模型，支持说话人区分与时间戳；单段超过 7.5 分钟自动无损分段。"
+        description = "国内直连，默认 asr-1.0 支持说话人区分与时间戳；超过 7.5 分钟自动无损重叠分段，并用离线声纹模型对齐跨段说话人。"
+    ),
+    DASHSCOPE(
+        id = "dashscope",
+        label = "阿里云百炼（长音频推荐）",
+        shortName = "阿里云百炼",
+        defaultEndpoint = "https://dashscope.aliyuncs.com/api/v1/services/audio/asr/transcription",
+        models = listOf("paraformer-v2", "qwen3-asr-flash-filetrans"),
+        maxDurationSeconds = 7200,
+        maxBytes = 500L * 1024 * 1024,
+        supportsVerbose = true,
+        description = "国内直连，无需自建 OSS（自动走百炼临时上传）；整段最长 2 小时原生全局区分说话人，支持 paraformer-v2 与 qwen3-asr-flash-filetrans。"
     ),
     SILICONFLOW(
         id = "siliconflow",

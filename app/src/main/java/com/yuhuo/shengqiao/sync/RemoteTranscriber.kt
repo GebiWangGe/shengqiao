@@ -84,10 +84,11 @@ internal class RemoteTranscriber(
     fun transcribeChunks(
         chunks: List<AudioChunk>,
         sourceSha1: String,
+        alignChunks: ((List<ChunkTranscript>) -> List<ParsedSegment>)? = null,
         progress: (String, Long, Long) -> Unit = { _, _, _ -> }
     ): RemoteTranscriptResult {
         require(chunks.isNotEmpty()) { "没有可转写的音频分段" }
-        val allSegments = mutableListOf<ParsedSegment>()
+        val chunkTranscripts = mutableListOf<ChunkTranscript>()
         val total = chunks.size
         val providerLabel = config.provider.shortName
         for ((index, chunk) in chunks.withIndex()) {
@@ -111,10 +112,16 @@ internal class RemoteTranscriber(
                 }
             }
             val parsed = parseResponse(raw, chunk.offsetMs, chunk.durationMs)
-            allSegments += parsed
+            chunkTranscripts += ChunkTranscript(chunk.offsetMs, chunk.durationMs, parsed)
             progress("$prefix · 已完成", size, size)
         }
-        return assembleResult(sourceSha1, allSegments, config.sourceTag, model)
+        val finalSegments = if (chunkTranscripts.size > 1 && alignChunks != null) {
+            progress("$providerLabel · 正在使用声纹模型对齐跨段说话人…", 0, 0)
+            alignChunks(chunkTranscripts)
+        } else {
+            chunkTranscripts.flatMap { it.segments }
+        }
+        return assembleResult(sourceSha1, finalSegments, config.sourceTag, model)
     }
 
     private class UnsupportedVerboseException : IllegalStateException()
@@ -326,7 +333,7 @@ internal class RemoteTranscriber(
             return -1L
         }
 
-        private val genericSpeakerPattern = Regex("^(?:speaker[_\\s-]*)?\\d+$", RegexOption.IGNORE_CASE)
+        private val genericSpeakerPattern = Regex("^(?:speaker[_\\s-]*|s)?\\d+$", RegexOption.IGNORE_CASE)
 
         private fun parseSpeaker(row: JSONObject, speakerMap: MutableMap<String, Int>): Pair<String, Int> {
             val raw = when {

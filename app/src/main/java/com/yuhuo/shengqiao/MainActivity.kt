@@ -29,11 +29,13 @@ import android.widget.*
 import com.yuhuo.shengqiao.bridge.BridgeClient
 import com.yuhuo.shengqiao.bridge.AdbPairingService
 import com.yuhuo.shengqiao.data.*
+import com.yuhuo.shengqiao.sync.DashScopeTranscriber
 import com.yuhuo.shengqiao.sync.NetworkRetry
 import com.yuhuo.shengqiao.sync.Operation
 import com.yuhuo.shengqiao.sync.RemoteDelete
 import com.yuhuo.shengqiao.sync.RemoteSyncIndex
 import com.yuhuo.shengqiao.sync.RemoteTranscriber
+import com.yuhuo.shengqiao.sync.SpeakerModelStore
 import com.yuhuo.shengqiao.sync.SyncService
 import com.yuhuo.shengqiao.sync.TransferGate
 import com.yuhuo.shengqiao.sync.WebDav
@@ -109,7 +111,8 @@ class MainActivity : Activity() {
     private var config = DavConfig()
     private var transcriptionConfig = TranscriptionConfig()
     private var activeTest: WebDav? = null
-    private var activeTranscribeTest: RemoteTranscriber? = null
+    @Volatile private var activeTranscribeTestAbort: (() -> Unit)? = null
+    @Volatile private var activeModelStore: SpeakerModelStore? = null
     private var deleteInFlight = false
     @Volatile private var activeDeleteAbort: (() -> Unit)? = null
     private var audioPlayer: RecordingPlayer? = null
@@ -746,15 +749,19 @@ class MainActivity : Activity() {
             toast(r.skipReason.ifEmpty { "源音频暂不可用，无法发起远程转写" })
             return
         }
-        val willChunk = r.duration > transcriptionConfig.provider.maxDurationSeconds ||
-            r.size > transcriptionConfig.provider.maxBytes
+        val willChunk = transcriptionConfig.provider != TranscriptionProvider.DASHSCOPE &&
+            (r.duration > transcriptionConfig.provider.maxDurationSeconds || r.size > transcriptionConfig.provider.maxBytes)
         if (r.transcript.isNotBlank()) {
             val detailMsg = buildString {
                 append("将使用 ${transcriptionConfig.provider.shortName}（${transcriptionConfig.effectiveModel}）在后台重新转写此录音，")
                 append("完成后覆盖本软件内的现有转写，并标记为远程 API 来源（后续手机自带转写不会再覆盖）。")
                 if (config.configured) append("\n\n转写完成后将自动反写更新远程 WebDAV / Obsidian，不修改手机系统录音机中的原始记录。")
                 else append("\n\n仅保存在当前软件内，不修改手机系统录音机中的原始记录。")
-                if (willChunk) append("\n\n提示：此录音较长，将自动无损分段上传转写；不同分段间的说话人编号可能会重新编号。")
+                if (willChunk && transcriptionConfig.provider == TranscriptionProvider.MINIMAX) {
+                    append("\n\n提示：此录音超过 7.5 分钟，将自动无损重叠分段，并使用离线声纹模型（CAM++）全局对齐说话人编号。")
+                } else if (willChunk) {
+                    append("\n\n提示：此录音较长，将自动无损分段上传转写。")
+                }
             }
             AlertDialog.Builder(this)
                 .setTitle("重新远程转写？")
@@ -763,7 +770,11 @@ class MainActivity : Activity() {
                 .setPositiveButton("开始转写") { _, _ -> start("transcribe", r.id) }
                 .show()
         } else {
-            if (willChunk) toast("已开始后台远程转写（录音较长，将自动分段上传）")
+            if (willChunk && transcriptionConfig.provider == TranscriptionProvider.MINIMAX) {
+                toast("已开始后台远程转写（超长录音将自动分段并进行声纹对齐）")
+            } else if (willChunk) {
+                toast("已开始后台远程转写（录音较长，将自动分段上传）")
+            }
             start("transcribe", r.id)
         }
     }
@@ -891,7 +902,7 @@ class MainActivity : Activity() {
         entry(
             "远程转写",
             if (transcriptionConfig.configured) "已配置 ${transcriptionConfig.provider.shortName} · ${transcriptionConfig.effectiveModel}"
-            else "未配置 · 支持 MiniMax / 硅基流动 / Groq",
+            else "未配置 · 支持 MiniMax / 阿里云百炼 / 硅基流动 / Groq",
             "transcribe"
         ) { transcribeSettingsPage() }
         entry("自动同步", if (AutoSync.enabled(this)) "已开启 · 管理同步与网络条件" else "已关闭 · 管理同步与网络条件", "auto") { autoSettingsPage() }
@@ -1083,17 +1094,28 @@ class MainActivity : Activity() {
             if (Operation.transcribe.busy) { toast("请等待当前后台转写结束"); return@button }
             if (testing) return@button
             val value = buildCandidate()
-            val client = try { RemoteTranscriber(value) } catch (e: Exception) {
+            val dashClient: DashScopeTranscriber?
+            val stdClient: RemoteTranscriber?
+            try {
+                if (value.provider == TranscriptionProvider.DASHSCOPE) {
+                    dashClient = DashScopeTranscriber(value)
+                    stdClient = null
+                } else {
+                    dashClient = null
+                    stdClient = RemoteTranscriber(value)
+                }
+            } catch (e: Exception) {
                 result.setTextColor(danger); result.text = e.message; return@button
             }
             testing = true; testButton.isEnabled = false; saveButton.isEnabled = false
-            result.setTextColor(blue); result.text = "正在发送 0.5 秒静音样本校验接口与密钥…"
+            result.setTextColor(blue)
+            result.text = if (dashClient != null) "正在校验阿里云百炼 API Key 与模型权限…" else "正在发送 0.5 秒静音样本校验接口与密钥…"
             worker.execute {
                 val error = runCatching {
-                    activeTranscribeTest = client
-                    client.testConnection(cacheDir)
+                    activeTranscribeTestAbort = { dashClient?.abort(); stdClient?.abort() }
+                    if (dashClient != null) dashClient.testConnection() else stdClient!!.testConnection(cacheDir)
                 }.exceptionOrNull()
-                activeTranscribeTest = null
+                activeTranscribeTestAbort = null
                 runOnUiThread {
                     testing = false; testButton.isEnabled = true; saveButton.isEnabled = true
                     if (isDestroyed || isFinishing) return@runOnUiThread
@@ -1114,7 +1136,7 @@ class MainActivity : Activity() {
             if (Operation.transcribe.busy) { toast("请等待当前后台转写结束"); return@button }
             try {
                 val value = buildCandidate()
-                RemoteTranscriber(value)
+                if (value.provider == TranscriptionProvider.DASHSCOPE) DashScopeTranscriber(value) else RemoteTranscriber(value)
                 settings.saveTranscription(value)
                 transcriptionConfig = value
                 toast("远程转写配置已保存")
@@ -1138,7 +1160,80 @@ class MainActivity : Activity() {
                 background = rounded(if (dark) Color.rgb(66, 36, 40) else Color.rgb(253, 236, 236), 12)
             }, top = 10)
         }
-        form.add(text("API Key 使用 Android Keystore 加密保存在本机。远程转写结果仅保存在当前软件并自动同步至 WebDAV / Obsidian，不会修改手机自带录音机记录。", 11f, muted), top = 16)
+
+        // Offline CAM++ speaker embedding model management for MiniMax multi-chunk alignment.
+        val modelBox = column().apply {
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+            background = rounded(surface, 12)
+        }
+        val modelStore = SpeakerModelStore(this)
+        modelBox.add(text("离线声纹对齐模型（MiniMax 长录音专用）", 13f, bold = true))
+        val modelStatus = text("", 12f, muted).apply { tag = "speaker-model-status" }
+        modelBox.add(modelStatus, top = 4)
+        var modelBusy = false
+        lateinit var modelAction: Button
+        fun renderModelStatus() {
+            val ready = modelStore.isReady()
+            modelStatus.setTextColor(if (ready) successColor else muted)
+            modelStatus.text = if (ready) {
+                "已就绪（3D-Speaker CAM++ · 27.0 MB）· MiniMax 超过 7.5 分钟分段转写时自动在本地对齐说话人编号。"
+            } else {
+                "未下载（27.0 MB）· MiniMax 超过 7.5 分钟分段时会自动下载，也可在此提前下载（复用“应用更新”中的代理设置）。"
+            }
+            modelAction.text = if (ready) "删除本地声纹模型" else "提前下载声纹模型（27 MB）"
+            modelAction.setTextColor(if (ready) danger else blue)
+            modelAction.background = rounded(
+                if (ready) (if (dark) Color.rgb(66, 36, 40) else Color.rgb(253, 236, 236)) else softBlue,
+                12
+            )
+        }
+        modelAction = button("提前下载声纹模型（27 MB）") {
+            if (modelBusy) { toast("正在处理声纹模型"); return@button }
+            if (Operation.transcribe.busy) { toast("请等待当前后台转写结束"); return@button }
+            if (modelStore.isReady()) {
+                modelStore.delete()
+                toast("已删除本地声纹模型")
+                renderModelStatus()
+                return@button
+            }
+            modelBusy = true
+            modelAction.isEnabled = false
+            modelStatus.setTextColor(blue)
+            modelStatus.text = "正在下载 3D-Speaker CAM++ 声纹模型…"
+            val useProxy = settings.getInfo("updateProxy", "true") == "true"
+            val storeInstance = SpeakerModelStore(this)
+            activeModelStore = storeInstance
+            worker.execute {
+                val error = runCatching {
+                    storeInstance.ensureReady(useProxy) { done, total ->
+                        val pct = if (total > 0) (done * 100 / total).toInt() else 0
+                        runOnUiThread {
+                            if (!isDestroyed && page == "settings-transcribe" && modelBusy) {
+                                modelStatus.text = "正在下载声纹模型：$pct%（${bytes(done)} / ${bytes(total)}）"
+                            }
+                        }
+                    }
+                }.exceptionOrNull()
+                if (activeModelStore === storeInstance) activeModelStore = null
+                runOnUiThread {
+                    modelBusy = false
+                    if (isDestroyed || isFinishing || page != "settings-transcribe") return@runOnUiThread
+                    modelAction.isEnabled = true
+                    if (error == null) {
+                        toast("离线声纹对齐模型已下载并校验通过")
+                        renderModelStatus()
+                    } else {
+                        modelStatus.setTextColor(danger)
+                        modelStatus.text = "下载失败：${error.message ?: error.javaClass.simpleName}"
+                    }
+                }
+            }
+        }.apply { tag = "speaker-model-action" }
+        renderModelStatus()
+        modelBox.add(modelAction, top = 10)
+        form.add(modelBox, top = 16)
+
+        form.add(text("API Key 使用 Android Keystore 加密保存在本机。远程转写结果仅保存在当前软件并自动同步至 WebDAV / Obsidian，不会修改手机自带录音机记录。", 11f, muted), top = 14)
         shell.add(ScrollView(this).apply { addView(form) }, height = 0, weight = 1f, top = 8)
     }
 
@@ -1772,7 +1867,7 @@ class MainActivity : Activity() {
         audioPlayer?.release(); audioPlayer = null
         updateGeneration.incrementAndGet(); activeUpdateClient?.cancel()
         unregisterReceiver(receiver)
-        activeDeleteAbort?.invoke(); activeTest?.abort(); activeTranscribeTest?.abort()
+        activeDeleteAbort?.invoke(); activeTest?.abort(); activeTranscribeTestAbort?.invoke(); activeModelStore?.abort()
         worker.shutdown(); uiWorker.shutdownNow(); updateWorker.shutdownNow(); store.close(); super.onDestroy()
     }
 }

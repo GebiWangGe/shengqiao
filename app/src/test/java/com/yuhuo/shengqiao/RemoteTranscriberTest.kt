@@ -142,7 +142,7 @@ class RemoteTranscriberTest {
         )
         val chunk2 = JSONObject().put(
             "segments", JSONArray()
-                .put(JSONObject().put("start", 2.0).put("end", 6.5).put("speaker", "SPEAKER_00").put("text", "第二段继续讨论。"))
+                .put(JSONObject().put("start", 2.0).put("end", 6.5).put("speaker", "S1").put("text", "第二段继续讨论。"))
         )
         val parsed = RemoteTranscriber.parseResponse(chunk1, offsetMs = 0L, chunkDurationMs = 450_000L) +
             RemoteTranscriber.parseResponse(chunk2, offsetMs = 450_000L, chunkDurationMs = 120_000L)

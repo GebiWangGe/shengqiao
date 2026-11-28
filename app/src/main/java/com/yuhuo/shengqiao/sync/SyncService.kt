@@ -479,8 +479,14 @@ class SyncService : Service() {
                 recordingTitle = r.title
                 check(r.available && r.skipReason.isEmpty()) { r.skipReason.ifEmpty { "源音频暂不可用，无法发起远程转写" } }
 
-                val client = RemoteTranscriber(config, token)
-                activeTranscribeAbort = { client.abort() }
+                val dashScopeClient = if (config.provider == TranscriptionProvider.DASHSCOPE) DashScopeTranscriber(config, token) else null
+                val remoteClient = if (dashScopeClient == null) RemoteTranscriber(config, token) else null
+                val modelStore = SpeakerModelStore(this)
+                activeTranscribeAbort = {
+                    dashScopeClient?.abort()
+                    remoteClient?.abort()
+                    modelStore.abort()
+                }
 
                 val bridge = SyncDependencies.bridge()
                 val before = bridge.fileInfo(r.path)
@@ -503,21 +509,59 @@ class SyncService : Service() {
                     }
                 }
                 if (token.get()) throw InterruptedIOException("远程转写已停止")
-                transcribeProgress(id, token, "$providerName · 正在检查音频分段…", 0, 0)
-                val chunks = AudioSegmenter.prepare(
-                    sourceFile = sourceFile,
-                    extension = ext,
-                    durationSeconds = r.duration,
-                    maxDurationSeconds = config.provider.maxDurationSeconds,
-                    maxBytes = config.provider.maxBytes,
-                    workDir = dir,
-                    cancelled = token
-                )
-                if (chunks.size > 1) {
-                    trace.append("[转写] ${r.title.take(60)} 将分 ${chunks.size} 段上传（$providerName）")
-                }
-                val result = client.transcribeChunks(chunks, r.sourceId) { step, done, total ->
-                    transcribeProgress(id, token, step, done, total)
+                val result = if (dashScopeClient != null) {
+                    dashScopeClient.transcribeFile(sourceFile, ext, r.sourceId) { step, done, total ->
+                        transcribeProgress(id, token, step, done, total)
+                    }
+                } else {
+                    transcribeProgress(id, token, "$providerName · 正在检查音频分段…", 0, 0)
+                    val overlapSec = if (config.provider.supportsVerbose) 10L else 0L
+                    val chunks = AudioSegmenter.prepare(
+                        sourceFile = sourceFile,
+                        extension = ext,
+                        durationSeconds = r.duration,
+                        maxDurationSeconds = config.provider.maxDurationSeconds,
+                        maxBytes = config.provider.maxBytes,
+                        workDir = dir,
+                        cancelled = token,
+                        overlapSeconds = overlapSec
+                    )
+                    val useProxy = settings.getInfo("updateProxy", "true") == "true"
+                    // Ensure offline CAM++ model is ready before spending MiniMax quota on multi-chunk diarized audio.
+                    var readyModel: File? = null
+                    if (chunks.size > 1 && config.provider == TranscriptionProvider.MINIMAX) {
+                        readyModel = modelStore.ensureReady(useProxy, token) { done, total ->
+                            transcribeProgress(id, token, "$providerName · 首次下载离线声纹对齐模型", done, total)
+                        }
+                    }
+                    if (chunks.size > 1) {
+                        trace.append("[转写] ${r.title.take(60)} 将分 ${chunks.size} 段上传（$providerName，重叠 ${overlapSec}s）")
+                    }
+                    remoteClient!!.transcribeChunks(
+                        chunks = chunks,
+                        sourceSha1 = r.sourceId,
+                        alignChunks = { chunkTranscripts ->
+                            val hasSpeakers = chunkTranscripts.any { c -> c.segments.any { it.speaker.isNotBlank() } }
+                            if (!hasSpeakers) {
+                                SpeakerAligner.alignAndMerge(chunkTranscripts, { FloatArray(0) }, embedder = null)
+                            } else {
+                                val modelFile = readyModel ?: modelStore.ensureReady(useProxy, token) { done, total ->
+                                    transcribeProgress(id, token, "$providerName · 首次下载离线声纹对齐模型", done, total)
+                                }
+                                OnnxSpeakerEmbedder(modelFile).use { embedder ->
+                                    SpeakerAligner.alignAndMerge(
+                                        chunks = chunkTranscripts,
+                                        decodeRanges = { ranges -> AudioPcmDecoder.decodeRanges(sourceFile, ext, ranges) },
+                                        embedder = embedder
+                                    ).also {
+                                        trace.append("[转写] 已完成 ${chunks.size} 段 CAM++ 声纹全局对齐")
+                                    }
+                                }
+                            }
+                        }
+                    ) { step, done, total ->
+                        transcribeProgress(id, token, step, done, total)
+                    }
                 }
                 if (token.get()) throw InterruptedIOException("远程转写已停止")
                 val saved = SyncDependencies.store(this).use { store ->
