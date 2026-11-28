@@ -33,6 +33,7 @@ import com.yuhuo.shengqiao.sync.NetworkRetry
 import com.yuhuo.shengqiao.sync.Operation
 import com.yuhuo.shengqiao.sync.RemoteDelete
 import com.yuhuo.shengqiao.sync.RemoteSyncIndex
+import com.yuhuo.shengqiao.sync.RemoteTranscriber
 import com.yuhuo.shengqiao.sync.SyncService
 import com.yuhuo.shengqiao.sync.TransferGate
 import com.yuhuo.shengqiao.sync.WebDav
@@ -101,11 +102,14 @@ class MainActivity : Activity() {
     private var marks = emptyMap<String, SyncMark>()
     private var transcriptLengths = emptyMap<String, Int>()
     private var summaryIds = emptySet<String>()
+    private var transcriptSources = emptyMap<String, String>()
     private var lastSyncOverrideId = ""
     private var cacheScan: String? = null
     private var shownCompletion = ""
     private var config = DavConfig()
+    private var transcriptionConfig = TranscriptionConfig()
     private var activeTest: WebDav? = null
+    private var activeTranscribeTest: RemoteTranscriber? = null
     private var deleteInFlight = false
     @Volatile private var activeDeleteAbort: (() -> Unit)? = null
     private var audioPlayer: RecordingPlayer? = null
@@ -118,12 +122,19 @@ class MainActivity : Activity() {
     private var detailState: TextView? = null
     private var detailError: TextView? = null
     private var detailSync: Button? = null
+    private var detailTranscribe: Button? = null
+    private var detailTranscribeStatus: TextView? = null
+    private var detailTranscriptHash = ""
+    private var detailTranscriptSource = ""
+    private var transcribeInterruptedNotice = false
     private var detailReadPending = false
     private var detailRefreshPending = false
-    private data class RetainedList(val config: DavConfig, val records: List<Recording>, val marks: Map<String, SyncMark>,
-        val states: Map<String, String>, val lengths: Map<String, Int>, val summaries: Set<String>, val stamp: String?)
+    private data class RetainedList(val config: DavConfig, val transcriptionConfig: TranscriptionConfig,
+        val records: List<Recording>, val marks: Map<String, SyncMark>,
+        val states: Map<String, String>, val lengths: Map<String, Int>, val summaries: Set<String>,
+        val sources: Map<String, String>, val stamp: String?)
     override fun onRetainNonConfigurationInstance(): Any =
-        RetainedList(config, records, marks, displayStates, transcriptLengths, summaryIds, cacheScan)
+        RetainedList(config, transcriptionConfig, records, marks, displayStates, transcriptLengths, summaryIds, transcriptSources, cacheScan)
     private val receiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             when (page) {
@@ -145,11 +156,21 @@ class MainActivity : Activity() {
         shownCompletion = settings.getInfo("lastCompletion")
         val retained = lastNonConfigurationInstance as? RetainedList
         if (retained != null) {
-            config = retained.config; records = retained.records; marks = retained.marks
+            config = retained.config; transcriptionConfig = retained.transcriptionConfig
+            records = retained.records; marks = retained.marks
             displayStates = retained.states; transcriptLengths = retained.lengths
-            summaryIds = retained.summaries; cacheScan = retained.stamp
-        } else config = runCatching { settings.load() }.getOrElse {
-            toast("已保存的凭据无法解密，请重新配置 WebDAV"); DavConfig()
+            summaryIds = retained.summaries; transcriptSources = retained.sources; cacheScan = retained.stamp
+        } else {
+            config = runCatching { settings.load() }.getOrElse {
+                toast("已保存的凭据无法解密，请重新配置 WebDAV"); DavConfig()
+            }
+            transcriptionConfig = runCatching { settings.loadTranscription() }.getOrElse {
+                TranscriptionConfig()
+            }
+        }
+        if (!Operation.transcribe.busy && settings.getInfo("transcribeInProgress") == "true") {
+            transcribeInterruptedNotice = true
+            settings.info("transcribeInProgress", "false")
         }
         registerReceiver(receiver, IntentFilter("com.yuhuo.shengqiao.CHANGED"), RECEIVER_NOT_EXPORTED)
         onBackInvokedDispatcher.registerOnBackInvokedCallback(android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT) {
@@ -301,6 +322,7 @@ class MainActivity : Activity() {
     private fun home() {
         audioPlayer?.release(); audioPlayer = null
         detailId = null; detailState = null; detailError = null; detailSync = null
+        detailTranscribe = null; detailTranscribeStatus = null
         page = "home"
         homeRoot?.let {
             shell = it
@@ -396,7 +418,11 @@ class MainActivity : Activity() {
                 card.add(bottom, top = 5); card.add(flags, top = 3); wrap.add(card)
                 RecordingRow(wrap, title, date, state, flags).also { wrap.tag = it }
             }
+            val transcribing = Operation.transcribe.running && Operation.transcribeId == r.id
+            val transcribeQueued = !transcribing && r.id in Operation.transcribeQueuedIds
             val status = when {
+                transcribing -> "远程转写中"
+                transcribeQueued -> "等待转写"
                 Operation.sync.running && Operation.currentId == r.id -> "同步中"
                 r.id in Operation.queuedIds -> if (r.id in Operation.manualIds) "优先排队" else "等待同步"
                 else -> displayStates[r.id] ?: "读取中"
@@ -410,7 +436,12 @@ class MainActivity : Activity() {
                 else -> blue
             })
             val chars = transcriptLength(r)
-            val flags = if (chars == 0) "缺少转写" else "转写 $chars 字符"
+            val srcShort = TranscriptSource.shortLabel(transcriptSource(r))
+            val flags = when {
+                chars == 0 -> "缺少转写"
+                srcShort.isNotEmpty() -> "$srcShort · 转写 $chars 字符"
+                else -> "转写 $chars 字符"
+            }
             holder.flags.text = "$flags${if (hasSummary(r)) "  ·  有摘要" else ""}  ·  ${bytes(r.size)}"
             // ListView delays item-click dispatch for its pressed-state animation. A child
             // click runs on release and is still cancelled when ListView intercepts a drag.
@@ -423,6 +454,9 @@ class MainActivity : Activity() {
 
     private fun transcriptLength(r: Recording): Int =
         if (r.transcript.isNotBlank()) r.transcript.length else transcriptLengths[r.id] ?: 0
+
+    private fun transcriptSource(r: Recording): String =
+        r.transcriptSource.ifBlank { transcriptSources[r.id].orEmpty() }
 
     private fun hasSummary(r: Recording): Boolean = r.summary.isNotBlank() || r.id in summaryIds
 
@@ -441,14 +475,16 @@ class MainActivity : Activity() {
         refreshInFlight = true
         val loadConfig = pendingConfigReload; pendingConfigReload = false
         val epoch = configEpoch
-        val priorConfig = config; val priorRecords = records; val priorMarks = marks
+        val priorConfig = config; val priorTranscribeConfig = transcriptionConfig
+        val priorRecords = records; val priorMarks = marks
         val priorStates = displayStates; val priorLengths = transcriptLengths
-        val priorSummaries = summaryIds; val priorStamp = cacheScan
+        val priorSummaries = summaryIds; val priorSources = transcriptSources; val priorStamp = cacheScan
         val priorOverrideId = lastSyncOverrideId
         uiWorker.execute {
             try {
                 val loadedConfig = if (loadConfig) runCatching { settings.load() }.getOrDefault(priorConfig) else priorConfig
-                val stamp = settings.getInfo("lastScan")
+                val loadedTranscribeConfig = if (loadConfig) runCatching { settings.loadTranscription() }.getOrDefault(priorTranscribeConfig) else priorTranscribeConfig
+                val stamp = settings.getInfo("lastScan") + ":" + settings.getInfo("lastTranscriptUpdate")
                 val loadedMarks = store.marks(loadedConfig.destination)
                 val currentOverrideId = if (Operation.sync.busy && Operation.currentWasSynced) Operation.currentId else ""
                 val needsReload = priorStamp != stamp || loadedMarks != priorMarks ||
@@ -458,7 +494,7 @@ class MainActivity : Activity() {
                 val snapshot = if (needsReload) {
                     store.loadHomeSnapshot(loadedConfig.destination, loadedConfig.obsidianDestination, ::syncDisplayState)
                 } else {
-                    HomeSnapshot(priorRecords, loadedMarks, priorStates, priorLengths, priorSummaries)
+                    HomeSnapshot(priorRecords, loadedMarks, priorStates, priorLengths, priorSummaries, priorSources)
                 }
                 runOnUiThread {
                     if (isDestroyed || isFinishing) return@runOnUiThread
@@ -466,10 +502,12 @@ class MainActivity : Activity() {
                     if (epoch == configEpoch) {
                         listDirty = listDirty || snapshot.records !== records || snapshot.marks != marks ||
                             snapshot.states != displayStates || snapshot.transcriptLengths != transcriptLengths ||
-                            snapshot.summaryIds != summaryIds
-                        config = loadedConfig; records = snapshot.records; marks = snapshot.marks
+                            snapshot.summaryIds != summaryIds || snapshot.transcriptSources != transcriptSources
+                        config = loadedConfig; transcriptionConfig = loadedTranscribeConfig
+                        records = snapshot.records; marks = snapshot.marks
                         displayStates = snapshot.states; transcriptLengths = snapshot.transcriptLengths
-                        summaryIds = snapshot.summaryIds; lastSyncOverrideId = currentOverrideId; cacheScan = stamp
+                        summaryIds = snapshot.summaryIds; transcriptSources = snapshot.transcriptSources
+                        lastSyncOverrideId = currentOverrideId; cacheScan = stamp
                         if (page == "home") {
                             renderHomeStatus()
                             if (listDirty) filterList()
@@ -510,6 +548,7 @@ class MainActivity : Activity() {
         val last = when {
             Operation.running || Operation.starting -> Operation.message + if (Operation.byteTotal > 0) "  ${bytes(Operation.bytes)}/${bytes(Operation.byteTotal)}" else ""
             Operation.message.isNotBlank() -> Operation.message
+            transcribeInterruptedNotice -> "上次后台转写因进程退出中断，原有记录未改动，可在详情页重新发起"
             settings.getInfo("operationInProgress") == "true" -> "上次同步被中断，重新同步会核对已完成文件"
             else -> settings.getInfo("lastOperation").ifBlank { "保留原始录音习惯，自动配对已有转写。" }
         }
@@ -527,7 +566,12 @@ class MainActivity : Activity() {
         if (!busy && completion.isNotEmpty() && shownCompletion != completion) {
             shownCompletion = completion
             if (settings.getInfo("lastOperationFailed") == "true") {
-                AlertDialog.Builder(this).setTitle(if (settings.getInfo("lastOperationAction") == "scan") "刷新失败" else "同步未完成")
+                val failureTitle = when (settings.getInfo("lastOperationAction")) {
+                    "scan" -> "刷新失败"
+                    "transcribe" -> "远程转写失败"
+                    else -> "同步未完成"
+                }
+                AlertDialog.Builder(this).setTitle(failureTitle)
                     .setMessage(settings.getInfo("lastOperation"))
                     .setPositiveButton("知道了", null).setNeutralButton("查看任务日志") { _, _ -> showTaskLog() }.show()
             }
@@ -567,6 +611,8 @@ class MainActivity : Activity() {
         audioPlayer?.release(); audioPlayer = null
         page = "detail"
         detailId = r.id
+        detailTranscriptHash = r.transcriptHash
+        detailTranscriptSource = r.transcriptSource
         val panel = CollapsiblePanel(this).apply { tag = "detail-panel" }
         base("录音详情", back = true, togglePanel = panel)
         val header = column().apply { tag = "detail-header" }
@@ -588,7 +634,10 @@ class MainActivity : Activity() {
         val mark = marks[r.id] ?: SyncMark()
         header.add(text((displayStates[r.id] ?: if (r.available) "未同步" else "源音频不可用") +
             if (r.transcript.isBlank()) " · 缺少转写" else "", 12f, blue).apply { detailState = this; maxLines = 2 }, top = 2)
-        header.add(text("${date(r.created)}  ·  ${MetadataParser.formatTime(r.duration)}  ·  ${bytes(r.size)}", 11f, muted), top = 2)
+        val sourceNote = if (TranscriptSource.isRemote(r.transcriptSource)) "  ·  ${TranscriptSource.label(r.transcriptSource)}" else ""
+        header.add(text("${date(r.created)}  ·  ${MetadataParser.formatTime(r.duration)}  ·  ${bytes(r.size)}$sourceNote", 11f, muted).apply {
+            setSingleLine(true); ellipsize = android.text.TextUtils.TruncateAt.END
+        }, top = 2)
         header.add(text(mark.error, 12f, danger).apply { maxLines = 2; visibility = if (mark.error.isBlank()) View.GONE else View.VISIBLE; detailError = this }, top = 3)
         if (r.skipReason.isNotEmpty()) header.add(text(r.skipReason, 12f, muted).apply { maxLines = 2 }, top = 3)
         val controls = row()
@@ -627,9 +676,14 @@ class MainActivity : Activity() {
             divider = null; selector = ColorDrawable(Color.TRANSPARENT)
             clipToPadding = false; setPadding(0, dp(8), 0, dp(12))
         }
-        val section = row().apply { setPadding(0, dp(8), 0, dp(10)) }
+        val section = row().apply { setPadding(0, dp(8), 0, dp(6)) }
         if (mark.time > 0) content.addHeaderView(text("最近同步：${date(mark.time, true)}", 11f, muted), null, false)
         section.add(text("转写正文", 16f, bold = true), 0, weight = 1f)
+        section.add(button(if (r.transcript.isNotBlank()) "重新转写" else "远程转写") { triggerRemoteTranscribe(r) }.apply {
+            tag = "remote-transcribe"; contentDescription = "调用远程 API 转写此条录音"; textSize = 12f
+            minHeight = 0; minimumHeight = 0; setPadding(dp(10), 0, dp(10), 0)
+            detailTranscribe = this
+        }, ViewGroup.LayoutParams.WRAP_CONTENT, dp(34))
         if (r.transcript.isNotBlank()) section.add(text("复制全文", 12f, blue).apply {
             gravity = Gravity.CENTER; minHeight = dp(40); setPadding(dp(12), 0, 0, 0)
             contentDescription = "复制完整转写"
@@ -639,6 +693,13 @@ class MainActivity : Activity() {
             }
         }, ViewGroup.LayoutParams.WRAP_CONTENT)
         content.addHeaderView(section, null, false)
+        val transcribeStatusView = text("", 12f, muted).apply {
+            tag = "remote-transcribe-status"
+            setPadding(0, 0, 0, dp(8))
+            visibility = View.GONE
+            detailTranscribeStatus = this
+        }
+        content.addHeaderView(transcribeStatusView, null, false)
         content.adapter = object : BaseAdapter() {
             override fun getCount() = blocks.size
             override fun getItem(position: Int) = blocks[position]
@@ -666,6 +727,47 @@ class MainActivity : Activity() {
         refreshDetail()
     }
 
+    private fun triggerRemoteTranscribe(r: Recording) {
+        if (Operation.transcribe.busy && Operation.transcribeId == r.id) {
+            stop("transcribe")
+            return
+        }
+        if (r.id in Operation.transcribeQueuedIds) {
+            toast("该录音已在后台转写队列中")
+            return
+        }
+        transcriptionConfig = runCatching { settings.loadTranscription() }.getOrDefault(transcriptionConfig)
+        if (!transcriptionConfig.configured) {
+            toast("请先配置远程转写 API")
+            transcribeSettingsPage()
+            return
+        }
+        if (!r.available || r.skipReason.isNotEmpty()) {
+            toast(r.skipReason.ifEmpty { "源音频暂不可用，无法发起远程转写" })
+            return
+        }
+        val willChunk = r.duration > transcriptionConfig.provider.maxDurationSeconds ||
+            r.size > transcriptionConfig.provider.maxBytes
+        if (r.transcript.isNotBlank()) {
+            val detailMsg = buildString {
+                append("将使用 ${transcriptionConfig.provider.shortName}（${transcriptionConfig.effectiveModel}）在后台重新转写此录音，")
+                append("完成后覆盖本软件内的现有转写，并标记为远程 API 来源（后续手机自带转写不会再覆盖）。")
+                if (config.configured) append("\n\n转写完成后将自动反写更新远程 WebDAV / Obsidian，不修改手机系统录音机中的原始记录。")
+                else append("\n\n仅保存在当前软件内，不修改手机系统录音机中的原始记录。")
+                if (willChunk) append("\n\n提示：此录音较长，将自动无损分段上传转写；不同分段间的说话人编号可能会重新编号。")
+            }
+            AlertDialog.Builder(this)
+                .setTitle("重新远程转写？")
+                .setMessage(detailMsg)
+                .setNegativeButton("取消", null)
+                .setPositiveButton("开始转写") { _, _ -> start("transcribe", r.id) }
+                .show()
+        } else {
+            if (willChunk) toast("已开始后台远程转写（录音较长，将自动分段上传）")
+            start("transcribe", r.id)
+        }
+    }
+
     private fun renderDetailTask(r: Recording, mark: SyncMark) {
         val active = Operation.sync.running && Operation.currentId == r.id
         val queued = r.id in Operation.queuedIds
@@ -690,6 +792,40 @@ class MainActivity : Activity() {
             else -> state + if (r.transcript.isBlank()) " · 缺少转写" else ""
         })
         detailError?.apply { updateText(mark.error); visibility = if (mark.error.isBlank()) View.GONE else View.VISIBLE }
+
+        val transcribing = Operation.transcribe.busy && Operation.transcribeId == r.id
+        val transcribeQueued = !transcribing && r.id in Operation.transcribeQueuedIds
+        val transcribeResult = Operation.transcribeResults[r.id]
+        detailTranscribe?.apply {
+            val label = when {
+                transcribing -> "停止转写"
+                transcribeQueued -> "排队转写"
+                r.transcript.isNotBlank() || transcriptLength(r) > 0 -> "重新转写"
+                else -> "远程转写"
+            }
+            updateText(label)
+            setTextColor(if (transcribing) danger else blue)
+            background = rounded(
+                if (transcribing) (if (dark) Color.rgb(66, 36, 40) else Color.rgb(253, 236, 236)) else softBlue,
+                10
+            )
+        }
+        detailTranscribeStatus?.apply {
+            val msg = when {
+                transcribing -> Operation.transcribe.message +
+                    if (Operation.transcribe.byteTotal > 0) "  ${bytes(Operation.transcribe.bytes)}/${bytes(Operation.transcribe.byteTotal)}" else ""
+                transcribeQueued -> "已加入后台转写队列，等待前一条完成…"
+                transcribeResult != null -> transcribeResult.message
+                else -> ""
+            }
+            updateText(msg)
+            setTextColor(when {
+                transcribing || transcribeQueued -> blue
+                transcribeResult?.failed == true -> danger
+                else -> successColor
+            })
+            visibility = if (msg.isBlank()) View.GONE else View.VISIBLE
+        }
     }
     private fun refreshDetail() {
         val id = detailId ?: return
@@ -704,12 +840,20 @@ class MainActivity : Activity() {
                 detailReadPending = false
                 if (!isDestroyed && page == "detail" && detailId == id && pair != null) {
                     marks = marks + (id to pair.second)
-                    val state = syncDisplayState(pair.first, pair.second, config.obsidianDestination)
+                    val fresh = pair.first
+                    val state = syncDisplayState(fresh, pair.second, config.obsidianDestination)
                     if (displayStates[id] != state) {
                         displayStates = displayStates + (id to state)
                         listDirty = true
                     }
-                    renderDetailTask(pair.first, pair.second)
+                    if (fresh.transcriptHash != detailTranscriptHash || fresh.transcriptSource != detailTranscriptSource) {
+                        if (fresh.transcript.isNotBlank()) transcriptLengths = transcriptLengths + (id to fresh.transcript.length)
+                        if (fresh.transcriptSource.isNotEmpty()) transcriptSources = transcriptSources + (id to fresh.transcriptSource)
+                        listDirty = true
+                        detail(fresh)
+                        return@runOnUiThread
+                    }
+                    renderDetailTask(fresh, pair.second)
                 }
                 if (detailRefreshPending) { detailRefreshPending = false; refreshDetail() }
             }
@@ -744,11 +888,258 @@ class MainActivity : Activity() {
             content.add(item, top = 10)
         }
         entry("同步服务器", if (config.configured) "已配置 WebDAV · 管理目录与连接" else "尚未配置 WebDAV", "server") { serverSettingsPage() }
+        entry(
+            "远程转写",
+            if (transcriptionConfig.configured) "已配置 ${transcriptionConfig.provider.shortName} · ${transcriptionConfig.effectiveModel}"
+            else "未配置 · 支持 MiniMax / 硅基流动 / Groq",
+            "transcribe"
+        ) { transcribeSettingsPage() }
         entry("自动同步", if (AutoSync.enabled(this)) "已开启 · 管理同步与网络条件" else "已关闭 · 管理同步与网络条件", "auto") { autoSettingsPage() }
         entry("应用更新", "当前版本 ${BuildConfig.VERSION_NAME} · 手动检查更新", "update") { updateSettingsPage() }
         entry("读取授权", if (BridgeClient.ready()) "读取服务已就绪" else "需要连接无线调试", "access") { accessSettingsPage() }
         content.add(text("声桥 ${BuildConfig.VERSION_NAME}", 11f, muted).apply { gravity = Gravity.CENTER }, top = 24)
         shell.add(ScrollView(this).apply { addView(content) }, height = 0, weight = 1f, top = 8)
+    }
+
+    private fun transcribeSettingsPage() {
+        page = "settings-transcribe"
+        base("远程转写", back = true)
+        transcriptionConfig = runCatching { settings.loadTranscription() }.getOrDefault(transcriptionConfig)
+        val form = column()
+        var selectedProvider = transcriptionConfig.provider
+        val draftKeys = mutableMapOf(selectedProvider to transcriptionConfig.apiKey)
+        val draftModels = mutableMapOf(selectedProvider to transcriptionConfig.effectiveModel)
+        var draftCustomEndpoint = if (selectedProvider == TranscriptionProvider.CUSTOM) transcriptionConfig.effectiveEndpoint else ""
+        var draftAllowHttp = transcriptionConfig.allowHttp
+
+        var endpointField: EditText? = null
+        var modelField: EditText? = null
+        var apiKeyField: EditText? = null
+        var httpCheck: CheckBox? = null
+
+        fun captureDrafts() {
+            apiKeyField?.let { draftKeys[selectedProvider] = it.text.toString().trim() }
+            if (selectedProvider == TranscriptionProvider.CUSTOM) {
+                endpointField?.let { draftCustomEndpoint = it.text.toString().trim() }
+                modelField?.let { draftModels[selectedProvider] = it.text.toString().trim() }
+                httpCheck?.let { draftAllowHttp = it.isChecked }
+            }
+        }
+
+        fun buildCandidate(): TranscriptionConfig {
+            captureDrafts()
+            val p = selectedProvider
+            val endpoint = if (p == TranscriptionProvider.CUSTOM) draftCustomEndpoint else p.defaultEndpoint
+            val model = when {
+                p == TranscriptionProvider.CUSTOM -> draftModels[p].orEmpty().trim()
+                p.models.size == 1 -> p.models.first()
+                else -> draftModels[p]?.takeIf { it in p.models } ?: p.models.first()
+            }
+            val key = draftKeys[p].orEmpty().trim()
+            return TranscriptionConfig(p.id, endpoint, key, model, p == TranscriptionProvider.CUSTOM && draftAllowHttp)
+        }
+
+        form.add(text("选择转写服务商", 13f, bold = true), top = 12)
+        val providerList = column()
+        form.add(providerList, top = 6)
+        val providerDesc = text("", 12f, muted).apply {
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            background = rounded(softBlue, 10)
+        }
+        form.add(providerDesc, top = 10)
+        val dynamicFields = column()
+        form.add(dynamicFields, top = 4)
+        val result = text("", 13f, blue).apply { tag = "transcribe-test-report"; setTextIsSelectable(true) }
+
+        fun addField(parent: LinearLayout, label: String, value: String, hint: String, secret: Boolean = false, fieldTag: String = ""): EditText {
+            parent.add(text(label, 13f, bold = true), top = 14)
+            return EditText(this).apply {
+                setText(value); this.hint = hint; textSize = 14f; setSingleLine(true)
+                if (fieldTag.isNotEmpty()) tag = fieldTag
+                inputType = if (secret) InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD else InputType.TYPE_CLASS_TEXT
+                setPadding(dp(12), 0, dp(12), 0); background = rounded(surface, 10)
+                if (secret) {
+                    val field = this
+                    var visible = false
+                    val toggle = ImageButton(this@MainActivity).apply {
+                        contentDescription = "显示 API Key"
+                        setImageResource(R.drawable.ic_visibility)
+                        imageTintList = android.content.res.ColorStateList.valueOf(muted)
+                        setPadding(dp(12), dp(12), dp(12), dp(12))
+                        scaleType = ImageView.ScaleType.FIT_CENTER
+                        val ripple = android.util.TypedValue()
+                        theme.resolveAttribute(android.R.attr.selectableItemBackgroundBorderless, ripple, true)
+                        setBackgroundResource(ripple.resourceId)
+                    }
+                    toggle.setOnClickListener {
+                        val start = field.selectionStart; val end = field.selectionEnd
+                        visible = !visible
+                        field.transformationMethod = if (visible) null else android.text.method.PasswordTransformationMethod.getInstance()
+                        toggle.setImageResource(if (visible) R.drawable.ic_visibility_off else R.drawable.ic_visibility)
+                        toggle.contentDescription = if (visible) "隐藏 API Key" else "显示 API Key"
+                        if (start >= 0 && end >= 0) field.setSelection(start, end)
+                    }
+                    field.background = ColorDrawable(Color.TRANSPARENT)
+                    field.setPaddingRelative(dp(12), 0, dp(60), 0)
+                    val box = FrameLayout(this@MainActivity).apply {
+                        background = rounded(surface, 10)
+                        addView(field, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+                        addView(toggle, FrameLayout.LayoutParams(dp(48), dp(48), Gravity.END or Gravity.CENTER_VERTICAL))
+                    }
+                    parent.add(box, height = dp(48), top = 6)
+                } else parent.add(this, height = dp(48), top = 6)
+            }
+        }
+
+        lateinit var renderDynamic: () -> Unit
+        fun renderProviders() {
+            providerList.removeAllViews()
+            TranscriptionProvider.entries.forEach { provider ->
+                val chosen = provider == selectedProvider
+                val item = row().apply {
+                    tag = "transcribe-provider-${provider.id}"
+                    setPadding(dp(14), dp(11), dp(14), dp(11))
+                    background = rounded(if (chosen) softBlue else surface, 12, if (chosen) blue else null)
+                    isClickable = true; isFocusable = true
+                    setOnClickListener {
+                        if (selectedProvider == provider) return@setOnClickListener
+                        captureDrafts()
+                        selectedProvider = provider
+                        result.text = ""
+                        renderProviders()
+                        renderDynamic()
+                    }
+                }
+                item.add(text(provider.label, 14f, if (chosen) blue else ink, bold = chosen), 0, weight = 1f)
+                item.add(text(if (chosen) "✓" else "", 14f, blue, bold = true), ViewGroup.LayoutParams.WRAP_CONTENT)
+                providerList.add(item, top = 6)
+            }
+            providerDesc.text = selectedProvider.description
+        }
+
+        renderDynamic = {
+            dynamicFields.removeAllViews()
+            endpointField = null; modelField = null; apiKeyField = null; httpCheck = null
+            val p = selectedProvider
+            if (p == TranscriptionProvider.CUSTOM) {
+                endpointField = addField(dynamicFields, "API 地址", draftCustomEndpoint,
+                    "https://your-host/v1/audio/transcriptions", fieldTag = "transcribe-endpoint")
+                httpCheck = CheckBox(this).apply {
+                    text = "允许 HTTP（仅限可信内网自建服务）"
+                    isChecked = draftAllowHttp
+                }
+                dynamicFields.add(httpCheck!!, top = 8)
+                modelField = addField(dynamicFields, "语音转写模型", draftModels[p].orEmpty(),
+                    "例如 whisper-1 / glm-asr-nano", fieldTag = "transcribe-model-input")
+                apiKeyField = addField(dynamicFields, "API Key（可选）", draftKeys[p].orEmpty(),
+                    "仅加密保存在本机，本地服务无鉴权可留空", secret = true, fieldTag = "transcribe-api-key")
+            } else {
+                val fixedInfo = if (p.models.size == 1) {
+                    "默认接口：${p.defaultEndpoint}\n默认模型：${p.models.first()}（唯一模型，无需手动选择）"
+                } else {
+                    "默认接口：${p.defaultEndpoint}"
+                }
+                dynamicFields.add(text(fixedInfo, 12f, muted), top = 10)
+                if (p.models.size > 1) {
+                    dynamicFields.add(text("选择语音转写模型", 13f, bold = true), top = 14)
+                    val chosenModel = draftModels[p]?.takeIf { it in p.models } ?: p.models.first()
+                    draftModels[p] = chosenModel
+                    val modelBox = column()
+                    fun renderModels() {
+                        modelBox.removeAllViews()
+                        val cur = draftModels[p] ?: p.models.first()
+                        p.models.forEachIndexed { idx, m ->
+                            val selected = m == cur
+                            val option = row().apply {
+                                tag = "transcribe-model-$idx"
+                                setPadding(dp(12), dp(10), dp(12), dp(10))
+                                background = rounded(if (selected) softBlue else surface, 10, if (selected) blue else null)
+                                isClickable = true; isFocusable = true
+                                setOnClickListener {
+                                    draftModels[p] = m
+                                    renderModels()
+                                }
+                            }
+                            option.add(text(m, 13f, if (selected) blue else ink, bold = selected), 0, weight = 1f)
+                            option.add(text(if (selected) "✓" else "", 13f, blue, bold = true), ViewGroup.LayoutParams.WRAP_CONTENT)
+                            modelBox.add(option, top = 6)
+                        }
+                    }
+                    renderModels()
+                    dynamicFields.add(modelBox, top = 4)
+                }
+                apiKeyField = addField(dynamicFields, "${p.shortName} API Key", draftKeys[p].orEmpty(),
+                    "输入 API Key，仅加密保存在本机", secret = true, fieldTag = "transcribe-api-key")
+            }
+        }
+
+        renderProviders()
+        renderDynamic()
+
+        var testing = false
+        lateinit var testButton: Button
+        lateinit var saveButton: Button
+        testButton = button("测试配置") {
+            if (Operation.transcribe.busy) { toast("请等待当前后台转写结束"); return@button }
+            if (testing) return@button
+            val value = buildCandidate()
+            val client = try { RemoteTranscriber(value) } catch (e: Exception) {
+                result.setTextColor(danger); result.text = e.message; return@button
+            }
+            testing = true; testButton.isEnabled = false; saveButton.isEnabled = false
+            result.setTextColor(blue); result.text = "正在发送 0.5 秒静音样本校验接口与密钥…"
+            worker.execute {
+                val error = runCatching {
+                    activeTranscribeTest = client
+                    client.testConnection(cacheDir)
+                }.exceptionOrNull()
+                activeTranscribeTest = null
+                runOnUiThread {
+                    testing = false; testButton.isEnabled = true; saveButton.isEnabled = true
+                    if (isDestroyed || isFinishing) return@runOnUiThread
+                    if (error == null) {
+                        result.setTextColor(successColor)
+                        result.text = "测试通过：${value.provider.shortName}（${value.effectiveModel}）可正常调用"
+                    } else {
+                        result.setTextColor(danger)
+                        result.text = "测试失败：${error.message ?: error.javaClass.simpleName}"
+                    }
+                }
+            }
+        }.apply { tag = "test-transcribe" }
+        form.add(testButton, top = 16)
+        form.add(result, top = 8)
+
+        saveButton = button("保存配置", true) {
+            if (Operation.transcribe.busy) { toast("请等待当前后台转写结束"); return@button }
+            try {
+                val value = buildCandidate()
+                RemoteTranscriber(value)
+                settings.saveTranscription(value)
+                transcriptionConfig = value
+                toast("远程转写配置已保存")
+                settingsPage()
+            } catch (e: Exception) {
+                result.setTextColor(danger); result.text = e.message
+            }
+        }.apply { tag = "save-transcribe" }
+        form.add(saveButton, top = 10)
+
+        if (transcriptionConfig.configured) {
+            form.add(button("清除当前配置") {
+                if (Operation.transcribe.busy) { toast("请等待当前后台转写结束"); return@button }
+                val empty = TranscriptionConfig()
+                settings.saveTranscription(empty)
+                transcriptionConfig = empty
+                toast("已清除远程转写配置")
+                settingsPage()
+            }.apply {
+                setTextColor(danger)
+                background = rounded(if (dark) Color.rgb(66, 36, 40) else Color.rgb(253, 236, 236), 12)
+            }, top = 10)
+        }
+        form.add(text("API Key 使用 Android Keystore 加密保存在本机。远程转写结果仅保存在当前软件并自动同步至 WebDAV / Obsidian，不会修改手机自带录音机记录。", 11f, muted), top = 16)
+        shell.add(ScrollView(this).apply { addView(form) }, height = 0, weight = 1f, top = 8)
     }
 
     private fun serverSettingsPage() {
@@ -1114,7 +1505,7 @@ class MainActivity : Activity() {
     }
     private fun confirmDelete(r: Recording) {
         if (deleteInFlight) { toast("正在删除，请稍候"); return }
-        if (Operation.scan.busy || Operation.sync.busy) { toast("请等待当前刷新或同步结束后再删除"); return }
+        if (Operation.scan.busy || Operation.sync.busy || Operation.transcribe.busy) { toast("请等待当前刷新、转写或同步结束后再删除"); return }
         val message = if (config.configured) {
             "将从声桥列表删除「${r.title}」，并一并删除远程 WebDAV / Obsidian 上已同步的对应文件。\n\n" +
                 "不会删除手机录音机里的原始音频和转写记录；后续刷新时，除非该录音在手机中被重命名或转写/内容发生变化，否则不会再重新出现。"
@@ -1131,7 +1522,7 @@ class MainActivity : Activity() {
 
     private fun performDelete(r: Recording) {
         if (deleteInFlight) return
-        if (Operation.scan.busy || Operation.sync.busy) { toast("请等待当前刷新或同步结束后再删除"); return }
+        if (Operation.scan.busy || Operation.sync.busy || Operation.transcribe.busy) { toast("请等待当前刷新、转写或同步结束后再删除"); return }
         deleteInFlight = true
         val progressDialog = AlertDialog.Builder(this)
             .setTitle("正在删除")
@@ -1164,6 +1555,7 @@ class MainActivity : Activity() {
                 }
                 store.markDeleted(full)
                 Operation.results = Operation.results - full.id
+                Operation.transcribeResults = Operation.transcribeResults - full.id
                 sendBroadcast(Intent("com.yuhuo.shengqiao.CHANGED").setPackage(packageName))
             }.exceptionOrNull()
             activeDeleteAbort = null
@@ -1189,7 +1581,7 @@ class MainActivity : Activity() {
 
     private fun confirmCleanupUnavailable() {
         if (deleteInFlight) { toast("正在清理，请稍候"); return }
-        if (Operation.scan.busy || Operation.sync.busy) { toast("请等待当前刷新或同步结束后再清理"); return }
+        if (Operation.scan.busy || Operation.sync.busy || Operation.transcribe.busy) { toast("请等待当前刷新、转写或同步结束后再清理"); return }
         val targets = records.filter { !it.available }
         if (targets.isEmpty()) { toast("当前没有已失效记录"); return }
         val body = column().apply { setPadding(dp(22), dp(10), dp(22), dp(4)) }
@@ -1218,7 +1610,7 @@ class MainActivity : Activity() {
 
     private fun performBatchDelete(ids: List<String>, deleteRemote: Boolean) {
         if (deleteInFlight || ids.isEmpty()) return
-        if (Operation.scan.busy || Operation.sync.busy) { toast("请等待当前刷新或同步结束后再清理"); return }
+        if (Operation.scan.busy || Operation.sync.busy || Operation.transcribe.busy) { toast("请等待当前刷新、转写或同步结束后再清理"); return }
         deleteInFlight = true
         val cancelled = AtomicBoolean(false)
         val progressMessage = text("正在准备清理 ${ids.size} 条已失效记录…", 13f, ink).apply {
@@ -1275,6 +1667,7 @@ class MainActivity : Activity() {
                             }
                             store.markDeleted(full)
                             Operation.results = Operation.results - full.id
+                            Operation.transcribeResults = Operation.transcribeResults - full.id
                         }.exceptionOrNull()
                         if (itemError == null) {
                             succeeded++
@@ -1327,15 +1720,26 @@ class MainActivity : Activity() {
         if (action == "sync" && id == null && Operation.sync.busy) { toast("批量同步正在进行；可以在详情优先同步单条"); return }
         if (!BridgeClient.ready()) { pendingAction = action to id; connectRecorder(); return }
         if (action == "sync" && !config.configured) { serverSettingsPage(); toast("请先配置 WebDAV"); return }
+        if (action == "transcribe") {
+            transcriptionConfig = runCatching { settings.loadTranscription() }.getOrDefault(transcriptionConfig)
+            if (!transcriptionConfig.configured) { transcribeSettingsPage(); toast("请先配置远程转写 API"); return }
+        }
         if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 101)
         Operation.prepare(action, id)
         runCatching { startForegroundService(Intent(this, SyncService::class.java).setAction(action).apply { id?.let { putExtra("id", it) } }) }
             .onFailure {
-                if (action == "scan") Operation.scan = Operation.scan.copy(starting = false)
-                else {
-                    Operation.sync = Operation.sync.copy(starting = false)
-                    if (id != null) { Operation.queuedIds = Operation.queuedIds - id; Operation.manualIds = Operation.manualIds - id }
+                when (action) {
+                    "scan" -> Operation.scan = Operation.scan.copy(starting = false)
+                    "transcribe" -> {
+                        Operation.transcribe = Operation.transcribe.copy(starting = false)
+                        if (id != null) Operation.transcribeQueuedIds = Operation.transcribeQueuedIds - id
+                        if (!Operation.transcribe.running) settings.info("transcribeInProgress", "false")
+                    }
+                    else -> {
+                        Operation.sync = Operation.sync.copy(starting = false)
+                        if (id != null) { Operation.queuedIds = Operation.queuedIds - id; Operation.manualIds = Operation.manualIds - id }
+                    }
                 }
                 toast("启动失败：${it.message}")
             }
@@ -1345,7 +1749,7 @@ class MainActivity : Activity() {
         val log = text(com.yuhuo.shengqiao.data.WebDavTrace(this, "task-diagnostic.log").read(), 12f).apply {
             setTextIsSelectable(true); setPadding(dp(14), dp(12), dp(14), dp(12))
         }
-        AlertDialog.Builder(this).setTitle("最近一次刷新 / 同步日志")
+        AlertDialog.Builder(this).setTitle("最近一次刷新 / 转写 / 同步日志")
             .setView(ScrollView(this).apply { addView(log) }).setPositiveButton("关闭", null).show()
     }
     private fun stop(action: String) { startService(Intent(this, SyncService::class.java).setAction("stop-$action")) }
@@ -1368,6 +1772,7 @@ class MainActivity : Activity() {
         audioPlayer?.release(); audioPlayer = null
         updateGeneration.incrementAndGet(); activeUpdateClient?.cancel()
         unregisterReceiver(receiver)
-        activeDeleteAbort?.invoke(); activeTest?.abort(); worker.shutdown(); uiWorker.shutdownNow(); updateWorker.shutdownNow(); store.close(); super.onDestroy()
+        activeDeleteAbort?.invoke(); activeTest?.abort(); activeTranscribeTest?.abort()
+        worker.shutdown(); uiWorker.shutdownNow(); updateWorker.shutdownNow(); store.close(); super.onDestroy()
     }
 }

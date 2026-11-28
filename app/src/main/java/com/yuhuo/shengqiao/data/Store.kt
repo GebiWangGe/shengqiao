@@ -27,11 +27,15 @@ data class DeletedRecord(
         // Never resurrect an unavailable or temporarily skipped source file as a new item.
         if (!r.available || r.skipReason.isNotEmpty()) return true
         if (title != r.title) return false
-        if (transcriptHash != r.transcriptHash) return false
+        if (transcriptHash != REMOTE_TRANSCRIPT_SENTINEL && transcriptHash != r.transcriptHash) return false
         if (summaryHash != r.summaryHash) return false
         if (metadataHash != r.metadataHash) return false
         if (contentSha256 != r.contentSha256) return false
         return true
+    }
+
+    companion object {
+        const val REMOTE_TRANSCRIPT_SENTINEL = "<remote>"
     }
 }
 
@@ -40,7 +44,8 @@ internal data class HomeSnapshot(
     val marks: Map<String, SyncMark>,
     val states: Map<String, String>,
     val transcriptLengths: Map<String, Int>,
-    val summaryIds: Set<String>
+    val summaryIds: Set<String>,
+    val transcriptSources: Map<String, String> = emptyMap()
 )
 
 internal data class ScanOutcome(
@@ -55,15 +60,16 @@ internal fun recordingFingerprint(r: Recording): String = hash(
     listOf(
         r.id, r.sourceId, r.title, r.path, r.size, r.duration, r.created,
         r.available, r.contentSha256, r.modifiedAt, r.skipReason,
-        r.transcriptHash, r.summaryHash, r.metadataHash
+        r.transcriptHash, r.transcriptSource, r.summaryHash, r.metadataHash
     ).joinToString("\n")
 )
 
-class Store(context: Context, name: String = "shengqiao.db") : SQLiteOpenHelper(context, name, null, 5) {
+class Store(context: Context, name: String = "shengqiao.db") : SQLiteOpenHelper(context, name, null, 6) {
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL("""CREATE TABLE recordings(id TEXT PRIMARY KEY,title TEXT,path TEXT,size INTEGER,
             duration INTEGER,created INTEGER,transcript TEXT,transcript_json TEXT,summary TEXT,
-            metadata TEXT,available INTEGER,seen INTEGER,source_id TEXT,content_sha256 TEXT,modified_at INTEGER,skip_reason TEXT)""")
+            metadata TEXT,available INTEGER,seen INTEGER,source_id TEXT,content_sha256 TEXT,modified_at INTEGER,
+            skip_reason TEXT,transcript_source TEXT DEFAULT '',transcript_updated_at INTEGER DEFAULT 0)""")
         db.execSQL("""CREATE TABLE sync_marks(destination TEXT,id TEXT,audio TEXT,text TEXT,
             summary TEXT,metadata TEXT,time INTEGER,error TEXT,remote_id TEXT,obsidian TEXT,PRIMARY KEY(destination,id))""")
         db.execSQL(CREATE_DELETED_TABLE)
@@ -81,6 +87,10 @@ class Store(context: Context, name: String = "shengqiao.db") : SQLiteOpenHelper(
         if (old < 3) db.execSQL("ALTER TABLE sync_marks ADD COLUMN obsidian TEXT")
         if (old < 4) db.execSQL("ALTER TABLE recordings ADD COLUMN skip_reason TEXT")
         if (old < 5) db.execSQL(CREATE_DELETED_TABLE)
+        if (old < 6) {
+            db.execSQL("ALTER TABLE recordings ADD COLUMN transcript_source TEXT DEFAULT ''")
+            db.execSQL("ALTER TABLE recordings ADD COLUMN transcript_updated_at INTEGER DEFAULT 0")
+        }
     }
 
     companion object {
@@ -127,9 +137,20 @@ class Store(context: Context, name: String = "shengqiao.db") : SQLiteOpenHelper(
                     }
                 }
                 var canonical = r.copy(id = existing?.id ?: r.id)
-                if (existing != null && existing.sourceId != r.sourceId &&
-                    r.contentSha256.isNotEmpty() && byHash[r.contentSha256] != null && r.transcript.isBlank()) {
+                val renamedSameContent = existing != null && existing.sourceId != r.sourceId &&
+                    r.contentSha256.isNotEmpty() && byHash[r.contentSha256] != null
+                if (existing != null && TranscriptSource.isRemote(existing.transcriptSource)) {
+                    // Remote API transcript takes precedence over later Xiaomi SoundRecorder scans.
+                    canonical = canonical.copy(
+                        transcript = existing.transcript,
+                        transcriptJson = existing.transcriptJson,
+                        transcriptSource = existing.transcriptSource,
+                        transcriptUpdatedAt = existing.transcriptUpdatedAt,
+                        summary = if (renamedSameContent) r.summary.ifBlank { existing.summary } else r.summary
+                    )
+                } else if (renamedSameContent && r.transcript.isBlank()) {
                     canonical = canonical.copy(transcript = existing.transcript, transcriptJson = existing.transcriptJson,
+                        transcriptSource = existing.transcriptSource, transcriptUpdatedAt = existing.transcriptUpdatedAt,
                         summary = r.summary.ifBlank { existing.summary })
                 }
                 if (existing != null && existing.id != r.id && previous.any { it.id == r.id }) {
@@ -154,6 +175,7 @@ class Store(context: Context, name: String = "shengqiao.db") : SQLiteOpenHelper(
                     put("metadata", canonical.metadata); put("available", if (canonical.available) 1 else 0); put("seen", 1)
                     put("source_id", canonical.sourceId); put("content_sha256", canonical.contentSha256); put("modified_at", canonical.modifiedAt)
                     put("skip_reason", canonical.skipReason)
+                    put("transcript_source", canonical.transcriptSource); put("transcript_updated_at", canonical.transcriptUpdatedAt)
                 }
                 db.insertWithOnConflict("recordings", null, values, SQLiteDatabase.CONFLICT_REPLACE)
             }
@@ -167,13 +189,15 @@ class Store(context: Context, name: String = "shengqiao.db") : SQLiteOpenHelper(
     @Synchronized internal fun recordingHeaders(): List<Recording> {
         val result = mutableListOf<Recording>()
         val columns = arrayOf("id", "title", "path", "size", "duration", "created",
-            "available", "source_id", "content_sha256", "modified_at", "skip_reason")
+            "available", "source_id", "content_sha256", "modified_at", "skip_reason",
+            "transcript_source", "transcript_updated_at")
         readableDatabase.query("recordings", columns, null, null, null, null, "created DESC").use { c ->
             fun s(name: String) = c.getString(c.getColumnIndexOrThrow(name)).orEmpty()
             fun l(name: String) = c.getLong(c.getColumnIndexOrThrow(name))
             while (c.moveToNext()) result += Recording(s("id"), s("title"), s("path"), l("size"),
                 l("duration"), l("created"), "", "", "", "", l("available") == 1L,
-                s("source_id").ifBlank { s("id") }, s("content_sha256"), l("modified_at"), s("skip_reason"))
+                s("source_id").ifBlank { s("id") }, s("content_sha256"), l("modified_at"), s("skip_reason"),
+                s("transcript_source"), l("transcript_updated_at"))
         }
         return result
     }
@@ -206,10 +230,12 @@ class Store(context: Context, name: String = "shengqiao.db") : SQLiteOpenHelper(
         val db = writableDatabase
         db.beginTransaction()
         try {
+            val tombstoneTranscriptHash = if (TranscriptSource.isRemote(r.transcriptSource))
+                DeletedRecord.REMOTE_TRANSCRIPT_SENTINEL else r.transcriptHash
             val values = ContentValues().apply {
                 put("id", r.id); put("source_id", r.sourceId); put("path", r.path)
                 put("size", r.size); put("modified_at", r.modifiedAt); put("content_sha256", r.contentSha256)
-                put("title", r.title); put("transcript_hash", r.transcriptHash)
+                put("title", r.title); put("transcript_hash", tombstoneTranscriptHash)
                 put("summary_hash", r.summaryHash); put("metadata_hash", r.metadataHash)
                 put("deleted_at", System.currentTimeMillis())
             }
@@ -218,6 +244,27 @@ class Store(context: Context, name: String = "shengqiao.db") : SQLiteOpenHelper(
             db.delete("sync_marks", "id=?", arrayOf(r.id))
             db.setTransactionSuccessful()
         } finally { db.endTransaction() }
+    }
+
+    /** Atomically overwrite a recording's transcript with a remote API result without touching system files. */
+    @Synchronized fun saveRemoteTranscript(
+        id: String,
+        transcript: String,
+        transcriptJson: String,
+        source: String,
+        updatedAt: Long = System.currentTimeMillis()
+    ): Recording? {
+        require(TranscriptSource.isRemote(source)) { "无效的远程转写来源标记：$source" }
+        require(transcript.isNotBlank()) { "远程转写内容不能为空" }
+        val target = recording(id) ?: return null
+        val values = ContentValues().apply {
+            put("transcript", transcript)
+            put("transcript_json", transcriptJson)
+            put("transcript_source", source)
+            put("transcript_updated_at", updatedAt)
+        }
+        writableDatabase.update("recordings", values, "id=?", arrayOf(target.id))
+        return recording(target.id)
     }
 
     /** Persist a disk-staged snapshot one recording at a time without keeping full transcripts in RAM. */
@@ -239,7 +286,13 @@ class Store(context: Context, name: String = "shengqiao.db") : SQLiteOpenHelper(
                 if (it.contentSha256.isEmpty() || it.contentSha256 == digest) byHash.putIfAbsent(digest, it)
             }
         }
-        data class Plan(val header: Recording, val inheritFromId: String?, val tombstone: DeletedRecord?)
+        data class Plan(
+            val header: Recording,
+            val preserveRemoteFromId: String?,
+            val inheritSummaryOnRemote: Boolean,
+            val inheritFromId: String?,
+            val tombstone: DeletedRecord?
+        )
         val resolvedIds = linkedSetOf<String>()
         val selectedBySource = linkedMapOf<String, Plan>()
         val aliasesToCollapse = mutableListOf<Pair<String, String>>()
@@ -249,14 +302,19 @@ class Store(context: Context, name: String = "shengqiao.db") : SQLiteOpenHelper(
             val existing = byHash[r.contentSha256] ?: bySource[r.sourceId]
             val tombstone = if (existing == null) deletedByHash[r.contentSha256] ?: deletedBySource[r.sourceId] else null
             val canonical = r.copy(id = existing?.id ?: r.id)
-            val inheritFromId = if (existing != null && existing.sourceId != r.sourceId &&
-                r.contentSha256.isNotEmpty() && byHash[r.contentSha256] != null && !staged.hasTranscript(r.sourceId))
+            val renamedSameContent = existing != null && existing.sourceId != r.sourceId &&
+                r.contentSha256.isNotEmpty() && byHash[r.contentSha256] != null
+            val preserveRemoteFromId = if (existing != null && TranscriptSource.isRemote(existing.transcriptSource))
+                existing.id else null
+            val inheritFromId = if (preserveRemoteFromId == null && renamedSameContent && !staged.hasTranscript(r.sourceId))
                 existing.id else null
             if (existing != null && existing.id != r.id && r.id in previousIds) {
                 aliasesToCollapse += canonical.id to r.id
             }
             if (!resolvedIds.add(canonical.id)) continue
-            selectedBySource[canonical.sourceId] = Plan(canonical, inheritFromId, tombstone)
+            selectedBySource[canonical.sourceId] = Plan(
+                canonical, preserveRemoteFromId, renamedSameContent, inheritFromId, tombstone
+            )
             if (tombstone == null && r.contentSha256.isNotEmpty()) {
                 byHash.entries.removeAll { it.value.id == canonical.id && it.key != r.contentSha256 }
                 byHash[r.contentSha256] = canonical
@@ -287,14 +345,29 @@ class Store(context: Context, name: String = "shengqiao.db") : SQLiteOpenHelper(
                     db.delete("deleted_recordings", "id=?", arrayOf(tombstone.id))
                 }
                 var canonical = assembled
-                if (plan.inheritFromId != null && canonical.transcript.isBlank()) {
-                    db.query("recordings", arrayOf("transcript", "transcript_json", "summary"),
+                if (plan.preserveRemoteFromId != null) {
+                    db.query("recordings", arrayOf("transcript", "transcript_json", "transcript_source", "transcript_updated_at", "summary"),
+                        "id=?", arrayOf(plan.preserveRemoteFromId), null, null, null).use { c ->
+                        if (c.moveToFirst()) {
+                            canonical = canonical.copy(
+                                transcript = c.getString(0).orEmpty(),
+                                transcriptJson = c.getString(1).orEmpty(),
+                                transcriptSource = c.getString(2).orEmpty(),
+                                transcriptUpdatedAt = c.getLong(3),
+                                summary = if (plan.inheritSummaryOnRemote) canonical.summary.ifBlank { c.getString(4).orEmpty() } else canonical.summary
+                            )
+                        }
+                    }
+                } else if (plan.inheritFromId != null && canonical.transcript.isBlank()) {
+                    db.query("recordings", arrayOf("transcript", "transcript_json", "transcript_source", "transcript_updated_at", "summary"),
                         "id=?", arrayOf(plan.inheritFromId), null, null, null).use { c ->
                         if (c.moveToFirst()) {
                             canonical = canonical.copy(
                                 transcript = c.getString(0).orEmpty(),
                                 transcriptJson = c.getString(1).orEmpty(),
-                                summary = canonical.summary.ifBlank { c.getString(2).orEmpty() }
+                                transcriptSource = c.getString(2).orEmpty(),
+                                transcriptUpdatedAt = c.getLong(3),
+                                summary = canonical.summary.ifBlank { c.getString(4).orEmpty() }
                             )
                         }
                     }
@@ -306,6 +379,7 @@ class Store(context: Context, name: String = "shengqiao.db") : SQLiteOpenHelper(
                     put("metadata", canonical.metadata); put("available", if (canonical.available) 1 else 0); put("seen", 1)
                     put("source_id", canonical.sourceId); put("content_sha256", canonical.contentSha256); put("modified_at", canonical.modifiedAt)
                     put("skip_reason", canonical.skipReason)
+                    put("transcript_source", canonical.transcriptSource); put("transcript_updated_at", canonical.transcriptUpdatedAt)
                 }
                 db.insertWithOnConflict("recordings", null, values, SQLiteDatabase.CONFLICT_REPLACE)
                 total++
@@ -348,7 +422,7 @@ class Store(context: Context, name: String = "shengqiao.db") : SQLiteOpenHelper(
                 val full = Recording(id, s("title"), s("path"), l("size"), l("duration"), l("created"),
                     s("transcript"), s("transcript_json"), s("summary"), s("metadata"),
                     l("available") == 1L, s("source_id").ifBlank { id }, s("content_sha256"),
-                    l("modified_at"), s("skip_reason"))
+                    l("modified_at"), s("skip_reason"), s("transcript_source"), l("transcript_updated_at"))
                 total++
                 if (full.transcript.isNotBlank()) transcribed++
                 if (full.skipReason.isNotEmpty()) deferred++
@@ -370,6 +444,7 @@ class Store(context: Context, name: String = "shengqiao.db") : SQLiteOpenHelper(
         val states = linkedMapOf<String, String>()
         val transcriptLengths = mutableMapOf<String, Int>()
         val summaryIds = mutableSetOf<String>()
+        val transcriptSources = mutableMapOf<String, String>()
         readableDatabase.query("recordings", null, null, null, null, null, "created DESC").use { c ->
             fun s(name: String) = c.getString(c.getColumnIndexOrThrow(name)).orEmpty()
             fun l(name: String) = c.getLong(c.getColumnIndexOrThrow(name))
@@ -378,15 +453,16 @@ class Store(context: Context, name: String = "shengqiao.db") : SQLiteOpenHelper(
                 val full = Recording(id, s("title"), s("path"), l("size"), l("duration"), l("created"),
                     s("transcript"), s("transcript_json"), s("summary"), s("metadata"),
                     l("available") == 1L, s("source_id").ifBlank { id }, s("content_sha256"),
-                    l("modified_at"), s("skip_reason"))
+                    l("modified_at"), s("skip_reason"), s("transcript_source"), l("transcript_updated_at"))
                 val mark = marks[id] ?: SyncMark()
                 states[id] = resolveState(full, mark, obsidianDestination)
                 if (full.transcript.isNotBlank()) transcriptLengths[id] = full.transcript.length
                 if (full.summary.isNotBlank()) summaryIds += id
+                if (full.transcriptSource.isNotEmpty()) transcriptSources[id] = full.transcriptSource
                 records += full.copy(transcript = "", transcriptJson = "", summary = "", metadata = "")
             }
         }
-        return HomeSnapshot(records, marks, states, transcriptLengths, summaryIds)
+        return HomeSnapshot(records, marks, states, transcriptLengths, summaryIds, transcriptSources)
     }
 
     /** Return recording IDs that still need syncing without retaining full transcripts across the whole list. */
@@ -401,7 +477,8 @@ class Store(context: Context, name: String = "shengqiao.db") : SQLiteOpenHelper(
                 val id = s("id")
                 val full = Recording(id, s("title"), s("path"), l("size"), l("duration"), l("created"),
                     s("transcript"), s("transcript_json"), s("summary"), s("metadata"),
-                    true, s("source_id").ifBlank { id }, s("content_sha256"), l("modified_at"), "")
+                    true, s("source_id").ifBlank { id }, s("content_sha256"), l("modified_at"), "",
+                    s("transcript_source"), l("transcript_updated_at"))
                 if (state(full, marks[id] ?: SyncMark(), obsidianDestination) != "已同步") pending += id
             }
         }
@@ -420,7 +497,8 @@ class Store(context: Context, name: String = "shengqiao.db") : SQLiteOpenHelper(
             while (c.moveToNext()) result += Recording(s("id"), s("title"), s("path"), l("size"),
                 l("duration"), l("created"), s("transcript"), s("transcript_json"), s("summary"),
                 s("metadata"), l("available") == 1L, s("source_id").ifBlank { s("id") },
-                s("content_sha256"), l("modified_at"), s("skip_reason"))
+                s("content_sha256"), l("modified_at"), s("skip_reason"),
+                s("transcript_source"), l("transcript_updated_at"))
         }
         return result
     }

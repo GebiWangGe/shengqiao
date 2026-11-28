@@ -12,8 +12,11 @@ import com.yuhuo.shengqiao.R
 import com.yuhuo.shengqiao.bridge.BridgeClient
 import com.yuhuo.shengqiao.bridge.IRecorderBridge
 import com.yuhuo.shengqiao.data.*
+import java.io.BufferedOutputStream
 import java.io.File
+import java.io.FileOutputStream
 import java.io.InterruptedIOException
+import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -32,7 +35,13 @@ class SyncService : Service() {
     private val main = Handler(Looper.getMainLooper())
     private val scanner = Executors.newSingleThreadExecutor()
     private val uploader = Executors.newSingleThreadExecutor()
+    private val transcriber = Executors.newSingleThreadExecutor()
     private val queue = UploadQueue()
+    private val transcribeQueue = ArrayDeque<String>()
+    private var activeTranscribeId: String? = null
+    private var activeTranscribeCancel: AtomicBoolean? = null
+    @Volatile private var activeTranscribeAbort: (() -> Unit)? = null
+    private var transcribeStopped = false
     private var remoteIndex = RemoteSyncIndex(deferWrites = true)
     private var scanCancelled = AtomicBoolean(false)
     private lateinit var settings: Settings
@@ -80,7 +89,23 @@ class SyncService : Service() {
         when (intent?.action) {
             "stop-scan" -> { scanCancelled.set(true); scanState(Operation.scan.copy(message = "正在停止刷新…")) }
             "stop-sync" -> stopUploads()
-            "stop" -> { scanCancelled.set(true); stopUploads() }
+            "stop-transcribe" -> stopTranscribes()
+            "stop" -> { scanCancelled.set(true); stopUploads(); stopTranscribes() }
+            "transcribe" -> {
+                val id = intent.getStringExtra("id")
+                if (!id.isNullOrBlank()) {
+                    transcribeStopped = false
+                    Operation.transcribeResults = Operation.transcribeResults - id
+                    if (activeTranscribeId != id && id !in transcribeQueue) transcribeQueue.addLast(id)
+                    settings.info("transcribeInProgress", "true")
+                    if (!Operation.transcribe.running) {
+                        transcribeState(TaskState(running = true, starting = false,
+                            currentId = activeTranscribeId ?: id, message = "正在准备远程转写…"))
+                    }
+                    trace.append("[转写] 已加入后台转写队列：$id")
+                    pumpTranscribe()
+                }
+            }
             "sync" -> {
                 val id = intent.getStringExtra("id")
                 if (syncStopped || !Operation.sync.running) {
@@ -422,6 +447,170 @@ class SyncService : Service() {
             message = message + if (indexWarning.isNotEmpty()) " · $indexWarning" else "")
         batchIds = null; syncState(state); complete("sync", state)
     }
+    private fun pumpTranscribe() {
+        if (activeTranscribeId != null) { publishQueue(); return }
+        val id = transcribeQueue.removeFirstOrNull()
+        if (id == null) {
+            finishTranscribes()
+            return
+        }
+        val token = AtomicBoolean(false)
+        activeTranscribeId = id
+        activeTranscribeCancel = token
+        transcribeState(TaskState(running = true, currentId = id, message = "远程转写 · 正在准备音频…"))
+        publishQueue()
+        transcriber.execute {
+            var recordingId = id
+            var recordingTitle = ""
+            var providerName = ""
+            var failure: Exception? = null
+            var workDir: File? = null
+            try {
+                if (token.get()) throw InterruptedIOException("远程转写已停止")
+                val config = settings.loadTranscription()
+                check(config.configured) { "请先在设置中配置远程转写 API" }
+                providerName = config.provider.shortName
+                val network = getSystemService(ConnectivityManager::class.java)
+                val capabilities = network.getNetworkCapabilities(network.activeNetwork)
+                check(capabilities != null) { "网络未连接，请联网后重试" }
+                val r = SyncDependencies.store(this).use { it.recording(id) }
+                    ?: error("此条录音已不在本地清单，请刷新后重试")
+                recordingId = r.id
+                recordingTitle = r.title
+                check(r.available && r.skipReason.isEmpty()) { r.skipReason.ifEmpty { "源音频暂不可用，无法发起远程转写" } }
+
+                val client = RemoteTranscriber(config, token)
+                activeTranscribeAbort = { client.abort() }
+
+                val bridge = SyncDependencies.bridge()
+                val before = bridge.fileInfo(r.path)
+                check(before[0] > 0) { "源音频不存在或为空，请刷新录音列表" }
+
+                val dir = File(cacheDir, "transcribe-work-${UUID.randomUUID()}").apply { mkdirs() }
+                workDir = dir
+                val ext = r.extension.ifBlank { "mp3" }
+                val sourceFile = File(dir, "source.$ext")
+                transcribeProgress(id, token, "$providerName · 正在读取音频", 0, before[0])
+                ParcelFileDescriptor.AutoCloseInputStream(bridge.openAudio(r.path)).use { input ->
+                    BufferedOutputStream(FileOutputStream(sourceFile), 64 * 1024).use { output ->
+                        val buf = ByteArray(64 * 1024)
+                        while (true) {
+                            if (token.get()) throw InterruptedIOException("远程转写已停止")
+                            val n = input.read(buf)
+                            if (n < 0) break
+                            output.write(buf, 0, n)
+                        }
+                    }
+                }
+                if (token.get()) throw InterruptedIOException("远程转写已停止")
+                transcribeProgress(id, token, "$providerName · 正在检查音频分段…", 0, 0)
+                val chunks = AudioSegmenter.prepare(
+                    sourceFile = sourceFile,
+                    extension = ext,
+                    durationSeconds = r.duration,
+                    maxDurationSeconds = config.provider.maxDurationSeconds,
+                    maxBytes = config.provider.maxBytes,
+                    workDir = dir,
+                    cancelled = token
+                )
+                if (chunks.size > 1) {
+                    trace.append("[转写] ${r.title.take(60)} 将分 ${chunks.size} 段上传（$providerName）")
+                }
+                val result = client.transcribeChunks(chunks, r.sourceId) { step, done, total ->
+                    transcribeProgress(id, token, step, done, total)
+                }
+                if (token.get()) throw InterruptedIOException("远程转写已停止")
+                val saved = SyncDependencies.store(this).use { store ->
+                    store.saveRemoteTranscript(r.id, result.transcript, result.transcriptJson, result.sourceTag)
+                }
+                check(saved != null) { "录音记录已不存在，未保存转写结果" }
+                settings.info("lastTranscriptUpdate", System.currentTimeMillis().toString())
+            } catch (e: Exception) {
+                failure = e
+            } finally {
+                workDir?.deleteRecursively()
+            }
+            post {
+                activeTranscribeAbort = null
+                val cancelled = token.get() || transcribeStopped
+                if (activeTranscribeId == id) {
+                    activeTranscribeId = null
+                    activeTranscribeCancel = null
+                }
+                if (cancelled) {
+                    Operation.transcribeResults = Operation.transcribeResults +
+                        (recordingId to ItemResult("远程转写已停止，原有记录未改动", false))
+                    trace.append("[转写] 已停止：${recordingTitle.ifBlank { recordingId }.take(60)}")
+                } else if (failure != null) {
+                    val reason = message(failure!!)
+                    Operation.transcribeResults = Operation.transcribeResults +
+                        (recordingId to ItemResult("远程转写失败：$reason", true))
+                    trace.append("[转写失败] ${recordingTitle.ifBlank { recordingId }.take(60)}；$reason")
+                } else {
+                    val davConfigured = runCatching { settings.load().configured }.getOrDefault(false)
+                    val msg = if (davConfigured) "远程转写完成（$providerName）· 已自动反写同步" else "远程转写完成（$providerName）"
+                    Operation.transcribeResults = Operation.transcribeResults + (recordingId to ItemResult(msg, false))
+                    trace.append("[转写完成] ${recordingTitle.ifBlank { recordingId }.take(60)}（$providerName）")
+                    if (davConfigured) enqueueAutoSyncAfterTranscribe(recordingId)
+                }
+                if (transcribeQueue.isEmpty()) {
+                    finishTranscribes(lastError = if (!cancelled) failure else null, lastProvider = providerName)
+                } else {
+                    publishQueue(); changed(); pumpTranscribe(); stopIfIdle()
+                }
+            }
+        }
+    }
+
+    private fun enqueueAutoSyncAfterTranscribe(id: String) {
+        if (syncStopped || !Operation.sync.running) {
+            outcomes.clear(); preparationError = ""; skipped = 0; syncStopped = false
+            batchIndexHits = 0; batchIndexQueued = 0
+            remoteIndex = RemoteSyncIndex(deferWrites = true)
+            preparedDestination = ""; indexFlushStarted = false; indexFlushAttempted = false; indexWarning = ""
+            batchIndexing = false; batchIndexCancelled = AtomicBoolean(false); pendingBatchIndexIds = null
+        }
+        Operation.results = Operation.results - id
+        queue.single(id)
+        trace.append("[转写→同步] 已自动加入单条反写同步")
+        syncState(Operation.sync.copy(running = true, starting = false))
+        pump()
+    }
+
+    private fun transcribeProgress(id: String, token: AtomicBoolean, step: String, done: Long, total: Long) = post {
+        if (activeTranscribeId != id || token.get()) return@post
+        transcribeState(TaskState(running = true, currentId = id, bytes = done, byteTotal = total,
+            message = "远程转写 · $step"))
+    }
+
+    private fun finishTranscribes(lastError: Exception? = null, lastProvider: String = "") {
+        if (activeTranscribeId != null || transcribeQueue.isNotEmpty() || !Operation.transcribe.busy) return
+        settings.info("transcribeInProgress", "false")
+        val state = when {
+            transcribeStopped -> TaskState(message = "远程转写已停止，原有记录未改动")
+            lastError != null -> TaskState(failed = true, message = "远程转写失败：${message(lastError)}")
+            else -> TaskState(message = if (lastProvider.isNotEmpty()) "远程转写完成（$lastProvider）" else "远程转写完成")
+        }
+        transcribeStopped = false
+        transcribeState(state)
+        complete("transcribe", state)
+        publishQueue(); changed(); stopIfIdle()
+    }
+
+    private fun stopTranscribes() {
+        transcribeStopped = true
+        transcribeQueue.clear()
+        activeTranscribeCancel?.set(true)
+        activeTranscribeAbort?.invoke()
+        activeTranscribeAbort = null
+        Operation.transcribeQueuedIds = emptySet()
+        if (activeTranscribeId == null) {
+            finishTranscribes()
+        } else {
+            transcribeState(Operation.transcribe.copy(message = "正在停止远程转写…"))
+        }
+    }
+
     private fun stopUploads() {
         batchWaiting = false; batchIds = null; syncStopped = true
         batchIndexCancelled.set(true); batchIndexAbort?.invoke(); batchIndexAbort = null
@@ -436,7 +625,12 @@ class SyncService : Service() {
         Operation.sync = state
         update()
     }
-    private fun publishQueue() { Operation.queuedIds = queue.pendingIds; Operation.manualIds = queue.manualIds }
+    private fun transcribeState(state: TaskState) { Operation.transcribe = state; update() }
+    private fun publishQueue() {
+        Operation.queuedIds = queue.pendingIds
+        Operation.manualIds = queue.manualIds
+        Operation.transcribeQueuedIds = transcribeQueue.toSet()
+    }
     private fun complete(action: String, state: TaskState) {
         Operation.last = state
         settings.info("lastOperation", state.message); settings.info("lastOperationFailed", state.failed.toString())
@@ -449,7 +643,9 @@ class SyncService : Service() {
     private fun changed() = sendBroadcast(Intent("com.yuhuo.shengqiao.CHANGED").setPackage(packageName))
     private fun post(block: () -> Unit) { main.post { if (!destroyed) block() } }
     private fun stopIfIdle() {
-        if (Operation.scan.busy || Operation.sync.busy || queue.busy || batchWaiting || batchIndexing || pendingBatchIndexIds != null) return
+        if (Operation.scan.busy || Operation.sync.busy || Operation.transcribe.busy ||
+            queue.busy || activeTranscribeId != null || transcribeQueue.isNotEmpty() ||
+            batchWaiting || batchIndexing || pendingBatchIndexIds != null) return
         settings.info("operationInProgress", "false")
         if (stopSelfResult(latestStartId)) {
             stopForeground(STOP_FOREGROUND_REMOVE); wakeLock?.let { if (it.isHeld) it.release() }; wakeLock = null
@@ -460,26 +656,39 @@ class SyncService : Service() {
         val builder = Notification.Builder(this, "sync").setSmallIcon(R.drawable.ic_notification)
             .setContentTitle("声桥 · 录音任务").setContentText(Operation.message.lineSequence().firstOrNull() ?: "正在准备…")
             .setStyle(Notification.BigTextStyle().bigText(Operation.message)).setContentIntent(open).setOngoing(true).setOnlyAlertOnce(true)
-        listOf("scan" to "停止刷新", "sync" to "停止同步").forEachIndexed { index, (action, label) ->
-            if ((if (action == "scan") Operation.scan else Operation.sync).busy) builder.addAction(Notification.Action.Builder(null, label,
+        listOf("scan" to "停止刷新", "sync" to "停止同步", "transcribe" to "停止转写").forEachIndexed { index, (action, label) ->
+            val busy = when (action) {
+                "scan" -> Operation.scan.busy
+                "sync" -> Operation.sync.busy
+                else -> Operation.transcribe.busy
+            }
+            if (busy) builder.addAction(Notification.Action.Builder(null, label,
                 PendingIntent.getService(this, index + 1, Intent(this, SyncService::class.java).setAction("stop-$action"), PendingIntent.FLAG_IMMUTABLE)).build())
         }
         return builder.build()
     }
     private fun message(e: Exception): String = when (e) {
-        is javax.net.ssl.SSLException -> "HTTPS 证书验证失败，请检查 NAS 证书与域名"
+        is javax.net.ssl.SSLException -> "HTTPS 证书验证失败，请检查服务器证书与地址"
         is java.net.UnknownHostException -> "无法解析服务器域名，请检查地址与网络"
-        is java.net.SocketTimeoutException -> "服务器连接超时，可重新同步继续"
+        is java.net.SocketTimeoutException -> "服务器连接超时，可重试继续"
         else -> e.message?.take(200) ?: "操作失败，请重试"
     }
-    override fun onTimeout(startId: Int, fgsType: Int) { scanCancelled.set(true); stopUploads(); stopSelf() }
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        scanCancelled.set(true); stopUploads()
+        // Leave transcribeInProgress intact on OS timeout so next launch informs the user.
+        transcribeQueue.clear(); activeTranscribeCancel?.set(true); activeTranscribeAbort?.invoke()
+        stopSelf()
+    }
     override fun onDestroy() {
         destroyed = true; scanCancelled.set(true); batchIndexCancelled.set(true); batchIndexAbort?.invoke()
         pendingBatchIndexIds = null
-        queue.stopAll(); scanner.shutdownNow(); uploader.shutdownNow()
+        activeTranscribeCancel?.set(true); activeTranscribeAbort?.invoke(); activeTranscribeAbort = null
+        transcribeQueue.clear(); activeTranscribeId = null
+        queue.stopAll(); scanner.shutdownNow(); uploader.shutdownNow(); transcriber.shutdownNow()
         Operation.scan = Operation.scan.copy(running = false, starting = false)
         Operation.sync = Operation.sync.copy(running = false, starting = false, currentId = "")
-        Operation.queuedIds = emptySet(); Operation.manualIds = emptySet()
+        Operation.transcribe = Operation.transcribe.copy(running = false, starting = false, currentId = "")
+        Operation.queuedIds = emptySet(); Operation.manualIds = emptySet(); Operation.transcribeQueuedIds = emptySet()
         wakeLock?.let { if (it.isHeld) it.release() }; wakeLock = null
         super.onDestroy()
     }
