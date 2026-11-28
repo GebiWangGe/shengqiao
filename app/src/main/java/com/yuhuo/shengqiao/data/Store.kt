@@ -9,6 +9,32 @@ data class SyncMark(val audio: String = "", val text: String = "", val summary: 
                     val metadata: String = "", val time: Long = 0, val error: String = "", val remoteId: String = "",
                     val obsidian: String = "")
 
+data class DeletedRecord(
+    val id: String,
+    val sourceId: String,
+    val path: String,
+    val size: Long,
+    val modifiedAt: Long,
+    val contentSha256: String,
+    val title: String,
+    val transcriptHash: String,
+    val summaryHash: String,
+    val metadataHash: String,
+    val deletedAt: Long = System.currentTimeMillis()
+) {
+    /** True when the source recording still matches the deleted version and should remain hidden. */
+    fun matchesUnchanged(r: Recording): Boolean {
+        // Never resurrect an unavailable or temporarily skipped source file as a new item.
+        if (!r.available || r.skipReason.isNotEmpty()) return true
+        if (title != r.title) return false
+        if (transcriptHash != r.transcriptHash) return false
+        if (summaryHash != r.summaryHash) return false
+        if (metadataHash != r.metadataHash) return false
+        if (contentSha256 != r.contentSha256) return false
+        return true
+    }
+}
+
 internal data class HomeSnapshot(
     val records: List<Recording>,
     val marks: Map<String, SyncMark>,
@@ -33,13 +59,14 @@ internal fun recordingFingerprint(r: Recording): String = hash(
     ).joinToString("\n")
 )
 
-class Store(context: Context, name: String = "shengqiao.db") : SQLiteOpenHelper(context, name, null, 4) {
+class Store(context: Context, name: String = "shengqiao.db") : SQLiteOpenHelper(context, name, null, 5) {
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL("""CREATE TABLE recordings(id TEXT PRIMARY KEY,title TEXT,path TEXT,size INTEGER,
             duration INTEGER,created INTEGER,transcript TEXT,transcript_json TEXT,summary TEXT,
             metadata TEXT,available INTEGER,seen INTEGER,source_id TEXT,content_sha256 TEXT,modified_at INTEGER,skip_reason TEXT)""")
         db.execSQL("""CREATE TABLE sync_marks(destination TEXT,id TEXT,audio TEXT,text TEXT,
             summary TEXT,metadata TEXT,time INTEGER,error TEXT,remote_id TEXT,obsidian TEXT,PRIMARY KEY(destination,id))""")
+        db.execSQL(CREATE_DELETED_TABLE)
     }
     override fun onUpgrade(db: SQLiteDatabase, old: Int, new: Int) {
         if (old < 2) {
@@ -53,12 +80,22 @@ class Store(context: Context, name: String = "shengqiao.db") : SQLiteOpenHelper(
         }
         if (old < 3) db.execSQL("ALTER TABLE sync_marks ADD COLUMN obsidian TEXT")
         if (old < 4) db.execSQL("ALTER TABLE recordings ADD COLUMN skip_reason TEXT")
+        if (old < 5) db.execSQL(CREATE_DELETED_TABLE)
+    }
+
+    companion object {
+        private const val CREATE_DELETED_TABLE = """CREATE TABLE IF NOT EXISTS deleted_recordings(
+            id TEXT PRIMARY KEY,source_id TEXT,path TEXT,size INTEGER,modified_at INTEGER,
+            content_sha256 TEXT,title TEXT,transcript_hash TEXT,summary_hash TEXT,metadata_hash TEXT,deleted_at INTEGER)"""
     }
 
     @Synchronized fun replaceSnapshot(snapshot: Snapshot): List<Recording> {
         val previous = recordings()
         val bySource = previous.associateBy { it.sourceId }
         val byHash = previous.filter { it.contentSha256.isNotEmpty() }.associateBy { it.contentSha256 }.toMutableMap()
+        val deleted = deletedRecords()
+        val deletedBySource = deleted.associateBy { it.sourceId }.toMutableMap()
+        val deletedByHash = deleted.filter { it.contentSha256.isNotEmpty() }.associateBy { it.contentSha256 }.toMutableMap()
         // v1 already stored actual uploaded SHA-256. It can identify a renamed source
         // even if the very first v2 scan sees a changed Xiaomi ID and an obsolete path.
         readableDatabase.rawQuery("SELECT id,audio FROM sync_marks WHERE length(audio)=64", null).use { c ->
@@ -79,6 +116,16 @@ class Store(context: Context, name: String = "shengqiao.db") : SQLiteOpenHelper(
                 // Content identity takes priority over Xiaomi IDs. Keep the original canonical
                 // ID (and every destination's receipts) when the source name/path/ID changes.
                 val existing = byHash[r.contentSha256] ?: bySource[r.sourceId]
+                if (existing == null) {
+                    val tombstone = deletedByHash[r.contentSha256] ?: deletedBySource[r.sourceId]
+                    if (tombstone != null) {
+                        if (tombstone.matchesUnchanged(r)) continue
+                        // Source changed (renamed / transcript or summary updated / bytes edited): resurrect as new.
+                        db.delete("deleted_recordings", "id=?", arrayOf(tombstone.id))
+                        deletedBySource.remove(tombstone.sourceId)
+                        if (tombstone.contentSha256.isNotEmpty()) deletedByHash.remove(tombstone.contentSha256)
+                    }
+                }
                 var canonical = r.copy(id = existing?.id ?: r.id)
                 if (existing != null && existing.sourceId != r.sourceId &&
                     r.contentSha256.isNotEmpty() && byHash[r.contentSha256] != null && r.transcript.isBlank()) {
@@ -131,6 +178,48 @@ class Store(context: Context, name: String = "shengqiao.db") : SQLiteOpenHelper(
         return result
     }
 
+    /** Include deleted tombstones' cached audio hashes so unchanged deleted files are not re-hashed on every scan. */
+    @Synchronized internal fun scannerPriors(): List<Recording> {
+        val active = recordingHeaders()
+        val seenSources = active.mapTo(mutableSetOf()) { it.sourceId }
+        val extra = deletedRecords().filter { it.sourceId !in seenSources }.map { d ->
+            Recording(d.id, d.title, d.path, d.size, 0, 0, "", "", "", "",
+                available = true, sourceId = d.sourceId, contentSha256 = d.contentSha256, modifiedAt = d.modifiedAt)
+        }
+        return active + extra
+    }
+
+    @Synchronized fun deletedRecords(): List<DeletedRecord> {
+        val result = mutableListOf<DeletedRecord>()
+        readableDatabase.query("deleted_recordings", null, null, null, null, null, "deleted_at DESC").use { c ->
+            fun s(name: String) = c.getString(c.getColumnIndexOrThrow(name)).orEmpty()
+            fun l(name: String) = c.getLong(c.getColumnIndexOrThrow(name))
+            while (c.moveToNext()) result += DeletedRecord(s("id"), s("source_id"), s("path"),
+                l("size"), l("modified_at"), s("content_sha256"), s("title"),
+                s("transcript_hash"), s("summary_hash"), s("metadata_hash"), l("deleted_at"))
+        }
+        return result
+    }
+
+    /** Remove a recording and its receipts from the app while recording its fingerprint to suppress re-import. */
+    @Synchronized fun markDeleted(r: Recording) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            val values = ContentValues().apply {
+                put("id", r.id); put("source_id", r.sourceId); put("path", r.path)
+                put("size", r.size); put("modified_at", r.modifiedAt); put("content_sha256", r.contentSha256)
+                put("title", r.title); put("transcript_hash", r.transcriptHash)
+                put("summary_hash", r.summaryHash); put("metadata_hash", r.metadataHash)
+                put("deleted_at", System.currentTimeMillis())
+            }
+            db.insertWithOnConflict("deleted_recordings", null, values, SQLiteDatabase.CONFLICT_REPLACE)
+            db.delete("recordings", "id=?", arrayOf(r.id))
+            db.delete("sync_marks", "id=?", arrayOf(r.id))
+            db.setTransactionSuccessful()
+        } finally { db.endTransaction() }
+    }
+
     /** Persist a disk-staged snapshot one recording at a time without keeping full transcripts in RAM. */
     @Synchronized internal fun replaceSnapshotStreaming(
         staged: StagedSnapshot,
@@ -140,6 +229,9 @@ class Store(context: Context, name: String = "shengqiao.db") : SQLiteOpenHelper(
         val previousIds = previous.mapTo(mutableSetOf()) { it.id }
         val bySource = previous.associateBy { it.sourceId }
         val byHash = previous.filter { it.contentSha256.isNotEmpty() }.associateBy { it.contentSha256 }.toMutableMap()
+        val deleted = deletedRecords()
+        val deletedBySource = deleted.associateBy { it.sourceId }.toMutableMap()
+        val deletedByHash = deleted.filter { it.contentSha256.isNotEmpty() }.associateBy { it.contentSha256 }.toMutableMap()
         readableDatabase.rawQuery("SELECT id,audio FROM sync_marks WHERE length(audio)=64", null).use { c ->
             val byId = previous.associateBy { it.id }
             while (c.moveToNext()) byId[c.getString(0)]?.let {
@@ -147,7 +239,7 @@ class Store(context: Context, name: String = "shengqiao.db") : SQLiteOpenHelper(
                 if (it.contentSha256.isEmpty() || it.contentSha256 == digest) byHash.putIfAbsent(digest, it)
             }
         }
-        data class Plan(val header: Recording, val inheritFromId: String?)
+        data class Plan(val header: Recording, val inheritFromId: String?, val tombstone: DeletedRecord?)
         val resolvedIds = linkedSetOf<String>()
         val selectedBySource = linkedMapOf<String, Plan>()
         val aliasesToCollapse = mutableListOf<Pair<String, String>>()
@@ -155,6 +247,7 @@ class Store(context: Context, name: String = "shengqiao.db") : SQLiteOpenHelper(
             .thenByDescending { bySource.containsKey(it.sourceId) }
             .thenByDescending { it.created }.thenByDescending { staged.hasTranscript(it.sourceId) })) {
             val existing = byHash[r.contentSha256] ?: bySource[r.sourceId]
+            val tombstone = if (existing == null) deletedByHash[r.contentSha256] ?: deletedBySource[r.sourceId] else null
             val canonical = r.copy(id = existing?.id ?: r.id)
             val inheritFromId = if (existing != null && existing.sourceId != r.sourceId &&
                 r.contentSha256.isNotEmpty() && byHash[r.contentSha256] != null && !staged.hasTranscript(r.sourceId))
@@ -163,8 +256,8 @@ class Store(context: Context, name: String = "shengqiao.db") : SQLiteOpenHelper(
                 aliasesToCollapse += canonical.id to r.id
             }
             if (!resolvedIds.add(canonical.id)) continue
-            selectedBySource[canonical.sourceId] = Plan(canonical, inheritFromId)
-            if (r.contentSha256.isNotEmpty()) {
+            selectedBySource[canonical.sourceId] = Plan(canonical, inheritFromId, tombstone)
+            if (tombstone == null && r.contentSha256.isNotEmpty()) {
                 byHash.entries.removeAll { it.value.id == canonical.id && it.key != r.contentSha256 }
                 byHash[r.contentSha256] = canonical
             }
@@ -188,6 +281,11 @@ class Store(context: Context, name: String = "shengqiao.db") : SQLiteOpenHelper(
             val selectedHeaders = selectedBySource.mapValues { it.value.header }
             staged.forEachBucket(selectedHeaders) { assembled ->
                 val plan = selectedBySource.getValue(assembled.sourceId)
+                val tombstone = plan.tombstone
+                if (tombstone != null) {
+                    if (tombstone.matchesUnchanged(assembled)) return@forEachBucket
+                    db.delete("deleted_recordings", "id=?", arrayOf(tombstone.id))
+                }
                 var canonical = assembled
                 if (plan.inheritFromId != null && canonical.transcript.isBlank()) {
                     db.query("recordings", arrayOf("transcript", "transcript_json", "summary"),

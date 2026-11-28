@@ -76,6 +76,17 @@ class RemoteSyncIndex(private val deferWrites: Boolean = false, val allowFastPat
         if (!deferWrites) flush(dav)
     }
 
+    @Synchronized fun remove(dav: WebDav, id: String): Boolean {
+        require(id.matches(Regex("[a-f0-9]{40}|[a-f0-9]{64}"))) { "远程索引录音 ID 无效" }
+        load(dav)
+        if (!records.has(id)) return false
+        records.remove(id)
+        writer = dav
+        dirty = true
+        if (!deferWrites) flush(dav)
+        return true
+    }
+
     @Synchronized fun flush() {
         if (!dirty) return
         flush(writer ?: error("远程索引尚未连接到服务器"))

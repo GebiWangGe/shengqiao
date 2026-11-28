@@ -125,7 +125,7 @@ class SyncService : Service() {
                 SyncDependencies.store(this).use { store ->
                     post { scanState(Operation.scan.copy(message = "正在导出本机录音与转写…")) }
                     val bridge = SyncDependencies.bridge()
-                    val previousHeaders = store.recordingHeaders()
+                    val previousHeaders = store.scannerPriors()
                     val exported = RecorderSnapshot.exportToFile(bridge, directory)
                     try {
                         val file = exported.file
@@ -142,7 +142,8 @@ class SyncService : Service() {
                             }
                             exported.commit(directory)
                         } else {
-                            val verified = RecordingScanner.verify(previousHeaders, previousHeaders, bridge, token, true) { index, total ->
+                            val activeHeaders = store.recordingHeaders()
+                            val verified = RecordingScanner.verify(activeHeaders, activeHeaders, bridge, token, true) { index, total ->
                                 post { scanState(Operation.scan.copy(message = "刷新本地录音状态 $index/$total")) }
                             }
                             if (token.get()) throw InterruptedIOException("刷新已停止")

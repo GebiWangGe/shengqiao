@@ -54,6 +54,32 @@ class ObsidianSync(private val dav: WebDav, val destination: String) {
         return ObsidianReceipt(MarkdownExport.fingerprint(r, destination), desired, digest, bytes)
     }
 
+    fun delete(id: String) {
+        require(id.matches(Regex("[a-f0-9]{40}|[a-f0-9]{64}")))
+        val statePath = ".shengqiao/$id.json"
+        val pendingPath = ".shengqiao/$id.rename.json"
+        val pending = dav.readJson(pendingPath)
+        if (pending != null) {
+            check(pending.getString("id") == id) { "Obsidian 改名记录不匹配" }
+            val from = validatePath(pending.getString("from"))
+            val to = validatePath(pending.getString("to"))
+            val temporary = pending.getString("temporary")
+            check(temporary == ".shengqiao/$id.moving") { "Obsidian 改名临时路径异常" }
+            dav.delete(temporary)
+            dav.delete(from)
+            dav.delete(to)
+            dav.delete(pendingPath)
+        }
+        val state = dav.readJson(statePath)
+        if (state != null) {
+            check(state.getString("id") == id) { "Obsidian 同步记录不匹配" }
+            val notePath = validatePath(state.getString("path"))
+            // Delete the note before the receipt so a failed attempt can always retry cleanly.
+            dav.delete(notePath)
+            dav.delete(statePath)
+        }
+    }
+
     private fun recover(pendingPath: String, statePath: String, id: String) {
         val pending = dav.readJson(pendingPath) ?: return
         check(pending.getString("id") == id) { "Obsidian 改名记录不匹配" }

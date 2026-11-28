@@ -58,6 +58,38 @@ class IdentityDeviceTest {
         assertEquals(2, db.recordings().size)
     }
 
+    @Test fun deletedRecordingStaysHiddenUntilRenamedOrTranscriptChanges() = isolated("delete-tombstone-test.db") { db ->
+        val first = record()
+        db.replaceSnapshot(Snapshot(listOf(first), 0, 0))
+        db.saveMark("nas", first.id, SyncMark(audio = first.contentSha256, text = first.transcriptHash,
+            metadata = first.metadataHash, time = 100))
+        db.markDeleted(first)
+        assertTrue(db.recordings().isEmpty())
+        assertEquals("", db.mark("nas", first.id).audio)
+
+        // Unchanged source stays hidden on subsequent scans.
+        val unchanged = db.replaceSnapshot(Snapshot(listOf(first), 0, 0))
+        assertTrue(unchanged.isEmpty())
+        assertTrue(db.recordings().isEmpty())
+
+        // Renaming the same audio content resurrects it as a fresh unsynced record.
+        val renamed = record("b".repeat(40), "改名后的会议")
+        val resurrected = db.replaceSnapshot(Snapshot(listOf(renamed), 0, 0))
+        assertEquals(1, resurrected.size)
+        assertEquals(renamed.id, resurrected.single().id)
+        assertEquals("未同步", db.state(resurrected.single(), db.mark("nas", resurrected.single().id)))
+        assertTrue(db.deletedRecords().isEmpty())
+
+        // Delete again and verify transcript edit resurrects it.
+        db.markDeleted(resurrected.single())
+        assertTrue(db.replaceSnapshot(Snapshot(listOf(renamed), 0, 0)).isEmpty())
+        val updatedText = renamed.copy(transcript = "新增转写", transcriptJson = "{\"sentences\":[\"新增转写\"]}")
+        val afterText = db.replaceSnapshot(Snapshot(listOf(updatedText), 0, 0))
+        assertEquals(1, afterText.size)
+        assertEquals("新增转写", afterText.single().transcript)
+        assertEquals("未同步", db.state(afterText.single(), db.mark("nas", afterText.single().id)))
+    }
+
     @Test fun upgradeV1PreservesReceiptsAndUsesTheirHashToRecognizeRename() {
         val name = "upgrade-test.db"
         context.deleteDatabase(name)

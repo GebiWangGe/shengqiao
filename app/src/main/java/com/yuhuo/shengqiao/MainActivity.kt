@@ -13,6 +13,8 @@ import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.ColorDrawable
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Bundle
 import android.provider.Settings as AndroidSettings
@@ -27,8 +29,12 @@ import android.widget.*
 import com.yuhuo.shengqiao.bridge.BridgeClient
 import com.yuhuo.shengqiao.bridge.AdbPairingService
 import com.yuhuo.shengqiao.data.*
+import com.yuhuo.shengqiao.sync.NetworkRetry
 import com.yuhuo.shengqiao.sync.Operation
+import com.yuhuo.shengqiao.sync.RemoteDelete
+import com.yuhuo.shengqiao.sync.RemoteSyncIndex
 import com.yuhuo.shengqiao.sync.SyncService
+import com.yuhuo.shengqiao.sync.TransferGate
 import com.yuhuo.shengqiao.sync.WebDav
 import com.yuhuo.shengqiao.sync.AutoSync
 import com.yuhuo.shengqiao.ui.Appearance
@@ -43,6 +49,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 class MainActivity : Activity() {
@@ -66,6 +73,7 @@ class MainActivity : Activity() {
     private lateinit var scan: Button
     private lateinit var sync: Button
     private lateinit var authorize: Button
+    private lateinit var cleanupUnavailable: Button
     private lateinit var list: ListView
     private lateinit var chips: LinearLayout
     private val worker = Executors.newSingleThreadExecutor()
@@ -98,6 +106,8 @@ class MainActivity : Activity() {
     private var shownCompletion = ""
     private var config = DavConfig()
     private var activeTest: WebDav? = null
+    private var deleteInFlight = false
+    @Volatile private var activeDeleteAbort: (() -> Unit)? = null
     private var audioPlayer: RecordingPlayer? = null
     private var appearancePopup: PopupWindow? = null
     private var restoredPosition: Pair<Int, Int>? = null
@@ -322,6 +332,13 @@ class MainActivity : Activity() {
         actions.add(Space(this), dp(10), 1)
         actions.add(sync, 0, dp(44), 1f)
         card.add(actions, top = 12)
+        cleanupUnavailable = button("清理已失效记录") { confirmCleanupUnavailable() }.apply {
+            tag = "cleanup-unavailable"
+            setTextColor(danger)
+            background = rounded(if (dark) Color.rgb(66, 36, 40) else Color.rgb(253, 236, 236), 12)
+            visibility = View.GONE
+        }
+        card.add(cleanupUnavailable, top = 8)
         panel.addView(column().apply { setPadding(0, dp(12), 0, 0); add(card) })
         shell.add(panel)
         val input = EditText(this).apply {
@@ -344,6 +361,7 @@ class MainActivity : Activity() {
             clipToPadding = false
             adapter = recordingAdapter
             setOnItemClickListener { _, _, position, _ -> openDetail(visible[position]) }
+            setOnItemLongClickListener { _, _, position, _ -> confirmDelete(visible[position]); true }
         }
         val empty = text("点击“刷新录音”，读取手机里的录音与已有转写。", 14f, muted).apply {
             gravity = Gravity.CENTER; setPadding(dp(25), dp(28), dp(25), dp(28))
@@ -398,6 +416,7 @@ class MainActivity : Activity() {
             // click runs on release and is still cancelled when ListView intercepts a drag.
             // Rebind every time: a recycled card must open its current recording.
             holder.root.setOnClickListener { openDetail(r) }
+            holder.root.setOnLongClickListener { confirmDelete(r); true }
             return holder.root
         }
     }
@@ -501,6 +520,9 @@ class MainActivity : Activity() {
         scan.isEnabled = true
         scan.updateText(if (Operation.scan.busy) "停止刷新" else "刷新录音")
         sync.updateText(if (Operation.sync.busy) "停止同步" else "一键同步")
+        val unavailable = records.count { !it.available }
+        cleanupUnavailable.visibility = if (cacheScan != null && unavailable > 0) View.VISIBLE else View.GONE
+        if (unavailable > 0) cleanupUnavailable.updateText("清理已失效（$unavailable 条）")
         val completion = settings.getInfo("lastCompletion")
         if (!busy && completion.isNotEmpty() && shownCompletion != completion) {
             shownCompletion = completion
@@ -550,6 +572,13 @@ class MainActivity : Activity() {
         val header = column().apply { tag = "detail-header" }
         val titleRow = row()
         titleRow.add(text(r.title, 19f, bold = true).apply { maxLines = 2; ellipsize = android.text.TextUtils.TruncateAt.END }, 0, weight = 1f)
+        titleRow.add(button("删除") { confirmDelete(r) }.apply {
+            tag = "delete-recording"; contentDescription = "删除此条记录"; textSize = 12f
+            minHeight = 0; minimumHeight = 0; setPadding(dp(8), 0, dp(8), 0)
+            setTextColor(danger)
+            background = rounded(if (dark) Color.rgb(66, 36, 40) else Color.rgb(253, 236, 236), 12)
+        }, dp(54), dp(36))
+        titleRow.add(Space(this), dp(6), 1)
         titleRow.add(button("同步", true) { start("sync", r.id) }.apply {
             tag = "sync-recording"; contentDescription = "同步此条录音"; textSize = 12f
             minHeight = 0; minimumHeight = 0; setPadding(dp(8), 0, dp(8), 0)
@@ -939,7 +968,7 @@ class MainActivity : Activity() {
         form.add(button("连接读取服务") { connectRecorder() }, top = 10)
         form.add(button("首次配对") { beginAdbPairing() }, top = 8)
         form.add(button("通过电脑 USB 启动") { showUsbStart() }, top = 8)
-        form.add(text("声桥 ${BuildConfig.VERSION_NAME}  ·  仅同步到你配置的服务器\n凭据使用 Android Keystore 加密；不删除手机或 NAS 上的原始录音。", 11f, muted), top = 24)
+        form.add(text("声桥 ${BuildConfig.VERSION_NAME}  ·  仅同步到你配置的服务器\n凭据使用 Android Keystore 加密；不删除手机上的原始录音。", 11f, muted), top = 24)
         shell.add(ScrollView(this).apply { addView(form) }, height = 0, weight = 1f, top = 8)
     }
 
@@ -1083,6 +1112,216 @@ class MainActivity : Activity() {
                 toast("启动命令已复制")
             }.setNegativeButton("关闭", null).show()
     }
+    private fun confirmDelete(r: Recording) {
+        if (deleteInFlight) { toast("正在删除，请稍候"); return }
+        if (Operation.scan.busy || Operation.sync.busy) { toast("请等待当前刷新或同步结束后再删除"); return }
+        val message = if (config.configured) {
+            "将从声桥列表删除「${r.title}」，并一并删除远程 WebDAV / Obsidian 上已同步的对应文件。\n\n" +
+                "不会删除手机录音机里的原始音频和转写记录；后续刷新时，除非该录音在手机中被重命名或转写/内容发生变化，否则不会再重新出现。"
+        } else {
+            "将从声桥列表删除「${r.title}」。\n\n" +
+                "不会删除手机录音机里的原始音频和转写记录；后续刷新时，除非该录音在手机中被重命名或转写/内容发生变化，否则不会再重新出现。"
+        }
+        AlertDialog.Builder(this).setTitle("删除这条记录？")
+            .setMessage(message)
+            .setNegativeButton("取消", null)
+            .setPositiveButton("确认删除") { _, _ -> performDelete(r) }
+            .show()
+    }
+
+    private fun performDelete(r: Recording) {
+        if (deleteInFlight) return
+        if (Operation.scan.busy || Operation.sync.busy) { toast("请等待当前刷新或同步结束后再删除"); return }
+        deleteInFlight = true
+        val progressDialog = AlertDialog.Builder(this)
+            .setTitle("正在删除")
+            .setMessage(if (config.configured) "正在删除远程同步文件与本地记录…" else "正在删除本地记录…")
+            .setCancelable(false)
+            .show()
+        val cancelled = AtomicBoolean(false)
+        worker.execute {
+            var deletedRemote = false
+            val error = runCatching {
+                val full = store.recording(r.id) ?: r
+                val currentConfig = runCatching { settings.load() }.getOrDefault(config)
+                if (currentConfig.configured) {
+                    val network = getSystemService(ConnectivityManager::class.java)
+                    val capabilities = network.getNetworkCapabilities(network.activeNetwork)
+                    check(capabilities != null) { "网络未连接，未删除远程和本地记录" }
+                    check(!currentConfig.wifiOnly || capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+                        "已启用仅 Wi-Fi 同步，请连接 Wi-Fi 后重试删除"
+                    }
+                    val mark = store.mark(currentConfig.destination, full.id)
+                    TransferGate.manual {
+                        NetworkRetry.run(cancelled) {
+                            val mainDav = WebDav(currentConfig, cancelled)
+                            val obsidianDav = WebDav(currentConfig.obsidianConfig, cancelled)
+                            activeDeleteAbort = { cancelled.set(true); mainDav.abort(); obsidianDav.abort() }
+                            RemoteDelete.deleteRecording(full, mark, mainDav, obsidianDav, currentConfig.obsidianDestination)
+                        }
+                    }
+                    deletedRemote = true
+                }
+                store.markDeleted(full)
+                Operation.results = Operation.results - full.id
+                sendBroadcast(Intent("com.yuhuo.shengqiao.CHANGED").setPackage(packageName))
+            }.exceptionOrNull()
+            activeDeleteAbort = null
+            runOnUiThread {
+                deleteInFlight = false
+                runCatching { progressDialog.dismiss() }
+                if (isDestroyed || isFinishing) return@runOnUiThread
+                if (error == null) {
+                    if (page == "detail" && detailId == r.id) {
+                        audioPlayer?.release(); audioPlayer = null
+                    }
+                    cacheScan = null; listDirty = true
+                    toast(if (deletedRemote) "已删除记录并清理远程文件" else "已删除记录")
+                    if (page == "detail" && detailId == r.id) home() else refresh()
+                } else {
+                    AlertDialog.Builder(this).setTitle("删除失败")
+                        .setMessage("远程或本地清理未完成，原有记录已保留。\n\n${error.message ?: error.javaClass.simpleName}")
+                        .setPositiveButton("知道了", null).show()
+                }
+            }
+        }
+    }
+
+    private fun confirmCleanupUnavailable() {
+        if (deleteInFlight) { toast("正在清理，请稍候"); return }
+        if (Operation.scan.busy || Operation.sync.busy) { toast("请等待当前刷新或同步结束后再清理"); return }
+        val targets = records.filter { !it.available }
+        if (targets.isEmpty()) { toast("当前没有已失效记录"); return }
+        val body = column().apply { setPadding(dp(22), dp(10), dp(22), dp(4)) }
+        body.add(text(
+            "共有 ${targets.size} 条记录的手机源文件已不存在，清理后将从声桥列表移除。\n\n" +
+                "不会影响手机中其他录音；后续若从手机回收站恢复原录音，除非改名或转写/内容发生变化，否则不会再重新出现。",
+            13f, ink
+        ))
+        var remoteCheckbox: CheckBox? = null
+        if (config.configured) {
+            remoteCheckbox = CheckBox(this).apply {
+                text = "同时删除远程 WebDAV / Obsidian 上已同步的文件"
+                textSize = 13f
+                isChecked = true
+            }
+            body.add(remoteCheckbox, top = 12)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("清理 ${targets.size} 条已失效记录？")
+            .setView(body)
+            .setNegativeButton("取消", null)
+            .setPositiveButton("确认清理") { _, _ ->
+                performBatchDelete(targets.map { it.id }, remoteCheckbox?.isChecked == true)
+            }.show()
+    }
+
+    private fun performBatchDelete(ids: List<String>, deleteRemote: Boolean) {
+        if (deleteInFlight || ids.isEmpty()) return
+        if (Operation.scan.busy || Operation.sync.busy) { toast("请等待当前刷新或同步结束后再清理"); return }
+        deleteInFlight = true
+        val cancelled = AtomicBoolean(false)
+        val progressMessage = text("正在准备清理 ${ids.size} 条已失效记录…", 13f, ink).apply {
+            setPadding(dp(22), dp(12), dp(22), dp(6))
+        }
+        val progressDialog = AlertDialog.Builder(this)
+            .setTitle("正在清理已失效记录")
+            .setView(progressMessage)
+            .setCancelable(false)
+            .setNegativeButton("停止") { _, _ ->
+                cancelled.set(true)
+                activeDeleteAbort?.invoke()
+            }
+            .show()
+        worker.execute {
+            var succeeded = 0
+            var failed = 0
+            var firstError = ""
+            var indexWarning = ""
+            var precheckError: String? = null
+            try {
+                val currentConfig = runCatching { settings.load() }.getOrDefault(config)
+                val doRemote = deleteRemote && currentConfig.configured
+                if (doRemote) {
+                    val network = getSystemService(ConnectivityManager::class.java)
+                    val capabilities = network.getNetworkCapabilities(network.activeNetwork)
+                    check(capabilities != null) { "网络未连接，未执行远程和本地清理" }
+                    check(!currentConfig.wifiOnly || capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+                        "已启用仅 Wi-Fi 同步，请连接 Wi-Fi 后重试清理"
+                    }
+                }
+                val remoteIndex = RemoteSyncIndex(deferWrites = true)
+                val runBlock: () -> Unit = {
+                    ids.forEachIndexed { index, id ->
+                        if (cancelled.get()) return@forEachIndexed
+                        runOnUiThread {
+                            if (!isDestroyed && !isFinishing) {
+                                progressMessage.text = "正在清理第 ${index + 1} / ${ids.size} 条…"
+                            }
+                        }
+                        val itemError = runCatching {
+                            val full = store.recording(id) ?: return@runCatching
+                            if (doRemote) {
+                                val mark = store.mark(currentConfig.destination, full.id)
+                                NetworkRetry.run(cancelled) {
+                                    val mainDav = WebDav(currentConfig, cancelled)
+                                    val obsidianDav = WebDav(currentConfig.obsidianConfig, cancelled)
+                                    activeDeleteAbort = { cancelled.set(true); mainDav.abort(); obsidianDav.abort() }
+                                    RemoteDelete.deleteRecording(
+                                        full, mark, mainDav, obsidianDav,
+                                        currentConfig.obsidianDestination, remoteIndex
+                                    )
+                                }
+                            }
+                            store.markDeleted(full)
+                            Operation.results = Operation.results - full.id
+                        }.exceptionOrNull()
+                        if (itemError == null) {
+                            succeeded++
+                        } else if (!cancelled.get()) {
+                            failed++
+                            if (firstError.isEmpty()) firstError = itemError.message ?: itemError.javaClass.simpleName
+                        }
+                    }
+                    if (doRemote && remoteIndex.hasPendingChanges()) {
+                        runCatching {
+                            val flushCancel = AtomicBoolean(false)
+                            val flushDav = WebDav(currentConfig, flushCancel)
+                            remoteIndex.flush(flushDav)
+                        }.onFailure {
+                            indexWarning = "远程索引缓存未更新，下次同步会自动核对"
+                        }
+                    }
+                }
+                if (doRemote) TransferGate.manual(runBlock) else runBlock()
+                if (succeeded > 0) sendBroadcast(Intent("com.yuhuo.shengqiao.CHANGED").setPackage(packageName))
+            } catch (e: Exception) {
+                precheckError = e.message ?: e.javaClass.simpleName
+            }
+            activeDeleteAbort = null
+            runOnUiThread {
+                deleteInFlight = false
+                runCatching { progressDialog.dismiss() }
+                if (isDestroyed || isFinishing) return@runOnUiThread
+                if (succeeded > 0) { cacheScan = null; listDirty = true; refresh() }
+                when {
+                    precheckError != null -> AlertDialog.Builder(this).setTitle("清理未开始")
+                        .setMessage(precheckError)
+                        .setPositiveButton("知道了", null).show()
+                    failed > 0 -> AlertDialog.Builder(this).setTitle("批量清理部分完成")
+                        .setMessage("已清理 $succeeded 条，失败 $failed 条（失败条目已保留）。" +
+                            (if (indexWarning.isNotEmpty()) "\n$indexWarning" else "") +
+                            "\n\n失败原因：$firstError")
+                        .setPositiveButton("知道了", null).show()
+                    cancelled.get() -> toast("已停止清理 · 已完成 $succeeded 条")
+                    else -> toast("已清理 $succeeded 条已失效记录" +
+                        (if (deleteRemote && config.configured) "并删除远程文件" else "") +
+                        if (indexWarning.isNotEmpty()) "（$indexWarning）" else "")
+                }
+            }
+        }
+    }
+
     private fun start(action: String, id: String? = null) {
         if (action == "scan" && Operation.scan.busy) { toast("正在刷新录音"); return }
         if (action == "sync" && id == null && Operation.sync.busy) { toast("批量同步正在进行；可以在详情优先同步单条"); return }
@@ -1129,6 +1368,6 @@ class MainActivity : Activity() {
         audioPlayer?.release(); audioPlayer = null
         updateGeneration.incrementAndGet(); activeUpdateClient?.cancel()
         unregisterReceiver(receiver)
-        activeTest?.abort(); worker.shutdown(); uiWorker.shutdownNow(); updateWorker.shutdownNow(); store.close(); super.onDestroy()
+        activeDeleteAbort?.invoke(); activeTest?.abort(); worker.shutdown(); uiWorker.shutdownNow(); updateWorker.shutdownNow(); store.close(); super.onDestroy()
     }
 }

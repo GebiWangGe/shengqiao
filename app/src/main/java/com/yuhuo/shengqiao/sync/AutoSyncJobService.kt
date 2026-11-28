@@ -42,7 +42,7 @@ class AutoSyncJobService : JobService() {
                 log.append("导出转写快照，检查增量")
                 SyncDependencies.store(this).use { store ->
                     val directory = SyncDependencies.directory(this)
-                    val previousHeaders = store.recordingHeaders()
+                    val previousHeaders = store.scannerPriors()
                     val exported = RecorderSnapshot.exportToFile(bridge, directory)
                     try {
                         val file = exported.file
@@ -54,7 +54,8 @@ class AutoSyncJobService : JobService() {
                             }
                             exported.commit(directory)
                         } else {
-                            val verified = RecordingScanner.verify(previousHeaders, previousHeaders, bridge, task.cancelled, true) { _, _ -> }
+                            val activeHeaders = store.recordingHeaders()
+                            val verified = RecordingScanner.verify(activeHeaders, activeHeaders, bridge, task.cancelled, true) { _, _ -> }
                             if (task.cancelled.get()) throw InterruptedIOException("任务已让位手动操作")
                             store.updateVerifiedHeaders(verified)
                         }
