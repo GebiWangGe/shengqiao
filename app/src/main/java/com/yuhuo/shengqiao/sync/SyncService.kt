@@ -476,7 +476,7 @@ class SyncService : Service() {
         val message = when {
             syncStopped -> "同步已停止，已完成的文件会保留"
             preparationError.isNotEmpty() -> preparationError
-            batchIds != null -> formatBatchSummary(ok, syncedNow, hitOk, missing, skipped, failures)
+            batchIds != null -> formatBatchSummary(ok, syncedNow, hitOk, skipped, failures)
             failures > 0 -> "单条同步失败：${selected.values.first { !it.success }.message}"
             else -> "单条同步完成 · $ok 条已同步" + if (missing > 0) " · $missing 条缺少转写" else ""
         }
@@ -780,7 +780,6 @@ class SyncService : Service() {
             ok: Int,
             syncedNow: Int,
             indexHits: Int,
-            missing: Int,
             skipped: Int,
             failures: Int
         ): String {
@@ -793,7 +792,6 @@ class SyncService : Service() {
             val parts = mutableListOf("同步结束", headline)
             if (failures > 0) parts += "$failures 条失败"
             if (skipped > 0) parts += "$skipped 条暂缓"
-            if (missing > 0) parts += "$missing 条缺少转写"
             return parts.joinToString(" · ")
         }
     }

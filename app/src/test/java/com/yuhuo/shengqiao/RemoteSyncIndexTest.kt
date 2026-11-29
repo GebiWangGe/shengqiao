@@ -69,24 +69,24 @@ class RemoteSyncIndexTest {
 
     @Test fun `formatBatchSummary separates synced count from index hits clearly`() {
         assertEquals(
-            "同步结束 · 共 175 条已同步（本次同步 72 条，索引命中 103 条） · 22 条缺少转写",
-            SyncService.formatBatchSummary(ok = 175, syncedNow = 72, indexHits = 103, missing = 22, skipped = 0, failures = 0)
+            "同步结束 · 共 175 条已同步（本次同步 72 条，索引命中 103 条）",
+            SyncService.formatBatchSummary(ok = 175, syncedNow = 72, indexHits = 103, skipped = 0, failures = 0)
         )
         assertEquals(
-            "同步结束 · 共 175 条已同步（全部命中远程索引，无需上传） · 22 条缺少转写",
-            SyncService.formatBatchSummary(ok = 175, syncedNow = 0, indexHits = 175, missing = 22, skipped = 0, failures = 0)
+            "同步结束 · 共 175 条已同步（全部命中远程索引，无需上传）",
+            SyncService.formatBatchSummary(ok = 175, syncedNow = 0, indexHits = 175, skipped = 0, failures = 0)
         )
         assertEquals(
             "同步结束 · 共 175 条已同步（本次同步 175 条）",
-            SyncService.formatBatchSummary(ok = 175, syncedNow = 175, indexHits = 0, missing = 0, skipped = 0, failures = 0)
+            SyncService.formatBatchSummary(ok = 175, syncedNow = 175, indexHits = 0, skipped = 0, failures = 0)
         )
         assertEquals(
-            "同步结束 · 共 173 条已同步（本次同步 70 条，索引命中 103 条） · 2 条失败 · 1 条暂缓 · 22 条缺少转写",
-            SyncService.formatBatchSummary(ok = 173, syncedNow = 70, indexHits = 103, missing = 22, skipped = 1, failures = 2)
+            "同步结束 · 共 173 条已同步（本次同步 70 条，索引命中 103 条） · 2 条失败 · 1 条暂缓",
+            SyncService.formatBatchSummary(ok = 173, syncedNow = 70, indexHits = 103, skipped = 1, failures = 2)
         )
         assertEquals(
             "同步结束 · 共 0 条已同步 · 2 条暂缓",
-            SyncService.formatBatchSummary(ok = 0, syncedNow = 0, indexHits = 0, missing = 0, skipped = 2, failures = 0)
+            SyncService.formatBatchSummary(ok = 0, syncedNow = 0, indexHits = 0, skipped = 2, failures = 0)
         )
     }
 
