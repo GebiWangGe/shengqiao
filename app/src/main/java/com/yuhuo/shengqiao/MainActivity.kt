@@ -78,10 +78,10 @@ class MainActivity : Activity() {
     private lateinit var summary: TextView
     private lateinit var coverage: TextView
     private lateinit var note: TextView
-    private lateinit var scan: Button
-    private lateinit var sync: Button
-    private lateinit var authorize: Button
-    private lateinit var cleanupUnavailable: Button
+    private lateinit var scan: ActionButton
+    private lateinit var sync: ActionButton
+    private lateinit var authorize: ActionButton
+    private lateinit var cleanupUnavailable: ActionButton
     private lateinit var list: ListView
     private lateinit var chips: LinearLayout
     private val worker = Executors.newSingleThreadExecutor()
@@ -219,6 +219,90 @@ class MainActivity : Activity() {
                                  height: Int = ViewGroup.LayoutParams.WRAP_CONTENT, weight: Float = 0f, top: Int = 0) {
         addView(view, LinearLayout.LayoutParams(width, height, weight).apply { topMargin = dp(top) })
     }
+    private inner class ActionButton(context: Context) : Button(context) {
+        private var leadingIcon: android.graphics.drawable.Drawable? = null
+        private var iconSizePx = dp(15)
+        private val iconGapPx = dp(6)
+        private var appliedKey = ""
+
+        init {
+            isAllCaps = false
+            textSize = 14f
+            gravity = Gravity.CENTER
+            includeFontPadding = false
+            minimumWidth = 0; minWidth = 0
+            minimumHeight = 0; minHeight = dp(40)
+            stateListAnimator = null
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            setPadding(dp(12), 0, dp(12), 0)
+        }
+
+        fun style(
+            label: String,
+            iconRes: Int?,
+            textColor: Int,
+            fill: android.graphics.drawable.Drawable,
+            radiusDp: Int = 13,
+            iconSizeDp: Int = 15,
+            rippleLight: Boolean = false
+        ) {
+            val key = "$label|$iconRes|$textColor|$radiusDp|$iconSizeDp|$rippleLight|$dark"
+            if (key == appliedKey) return
+            appliedKey = key
+            updateText(label)
+            setTextColor(textColor)
+            iconSizePx = dp(iconSizeDp)
+            leadingIcon = iconRes?.let {
+                getDrawable(it)?.mutate()?.apply {
+                    setTint(textColor)
+                    setBounds(0, 0, iconSizePx, iconSizePx)
+                }
+            }
+            val rippleColor = android.content.res.ColorStateList.valueOf(
+                if (rippleLight) Color.argb(46, 255, 255, 255)
+                else if (dark) Color.argb(38, 255, 255, 255)
+                else Color.argb(24, 18, 105, 235)
+            )
+            background = android.graphics.drawable.RippleDrawable(rippleColor, fill, rounded(Color.WHITE, radiusDp))
+            invalidate()
+        }
+
+        override fun onDraw(canvas: android.graphics.Canvas) {
+            val icon = leadingIcon
+            if (icon == null) {
+                super.onDraw(canvas)
+                return
+            }
+            val textWidth = paint.measureText(text.toString())
+            val totalWidth = iconSizePx + iconGapPx + textWidth
+            val startX = ((width - totalWidth) / 2f).coerceAtLeast(paddingLeft.toFloat())
+            val iconTop = (height - iconSizePx) / 2f
+            canvas.save()
+            canvas.translate(startX, iconTop)
+            icon.draw(canvas)
+            canvas.restore()
+            canvas.save()
+            canvas.translate((iconSizePx + iconGapPx) / 2f, 0f)
+            super.onDraw(canvas)
+            canvas.restore()
+        }
+    }
+
+    private fun primaryGradient(radiusDp: Int = 13) = GradientDrawable(
+        GradientDrawable.Orientation.TOP_BOTTOM,
+        if (dark) intArrayOf(Color.rgb(42, 108, 212), Color.rgb(27, 83, 173))
+        else intArrayOf(Color.rgb(37, 122, 248), Color.rgb(16, 98, 224))
+    ).apply { cornerRadius = dp(radiusDp).toFloat() }
+
+    private fun styleHomePrimary(btn: ActionButton, label: String, iconRes: Int) =
+        btn.style(label, iconRes, Color.WHITE, primaryGradient(13), radiusDp = 13, rippleLight = true)
+
+    private fun styleHomeSecondary(btn: ActionButton, label: String, iconRes: Int) =
+        btn.style(label, iconRes, blue, rounded(softBlue, 13, if (dark) Color.rgb(52, 74, 108) else Color.rgb(206, 222, 252)), radiusDp = 13)
+
+    private fun styleHomeDanger(btn: ActionButton, label: String, iconRes: Int) =
+        btn.style(label, iconRes, danger, rounded(softDanger, 13, if (dark) Color.rgb(108, 56, 62) else Color.rgb(245, 206, 206)), radiusDp = 13)
+
     private fun button(label: String, primary: Boolean = false, action: () -> Unit) = Button(this).apply {
         text = label; isAllCaps = false; textSize = 14f; minHeight = dp(44); minimumWidth = 0
         stateListAnimator = null
@@ -455,37 +539,54 @@ class MainActivity : Activity() {
         val panel = CollapsiblePanel(this).apply { tag = "home-panel"; startCollapsed = restoreCollapsed }
         homePanel = panel
         base("小米声桥", "录音与文字，一起抵达。", togglePanel = panel)
-        val card = column().apply { setPadding(dp(14), dp(12), dp(14), dp(12)); background = rounded(surface) }
-        status = text("", 12f, muted)
-        summary = text("", 20f, bold = true)
-        coverage = text("", 12f, muted).apply { tag = "sync-coverage" }
-        note = text("", 12f, muted)
-        card.add(status); card.add(summary, top = 6); card.add(coverage, top = 4); card.add(note, top = 4)
-        card.add(text("查看任务日志", 12f, blue).apply {
+        val card = column().apply {
+            setPadding(dp(16), dp(14), dp(16), dp(14))
+            background = rounded(surface, 16, border)
+        }
+        val topStatusRow = row()
+        status = text("", 11.5f, muted).apply { includeFontPadding = false; setSingleLine(true); ellipsize = android.text.TextUtils.TruncateAt.END }
+        topStatusRow.add(status, 0, weight = 1f)
+        topStatusRow.add(text("任务日志 ›", 11.5f, blue).apply {
+            includeFontPadding = false
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            setPadding(dp(10), dp(4), 0, dp(4))
             setOnClickListener { showTaskLog() }
-            setPadding(0, dp(5), 0, dp(5))
         }, ViewGroup.LayoutParams.WRAP_CONTENT)
-        authorize = button("连接读取服务") { connectRecorder() }
-        card.add(authorize, top = 10)
+        summary = text("", 20f, bold = true).apply { includeFontPadding = false }
+        coverage = text("", 12f, muted).apply { tag = "sync-coverage"; includeFontPadding = false }
+        note = text("", 12f, muted)
+        card.add(topStatusRow); card.add(summary, top = 8); card.add(coverage, top = 4); card.add(note, top = 4)
+        authorize = ActionButton(this).apply {
+            styleHomeSecondary(this, "连接读取服务", R.drawable.ic_sync)
+            setOnClickListener { connectRecorder() }
+        }
+        card.add(authorize, height = dp(40), top = 12)
         val actions = row()
-        scan = button("刷新录音") { if (Operation.scan.busy) stop("scan") else start("scan") }
-        sync = button("一键同步", true) { if (Operation.sync.busy) stop("sync") else start("sync") }
-        actions.add(scan, 0, dp(44), 1f)
+        scan = ActionButton(this).apply {
+            styleHomeSecondary(this, "刷新录音", R.drawable.ic_refresh)
+            setOnClickListener { if (Operation.scan.busy) stop("scan") else start("scan") }
+        }
+        sync = ActionButton(this).apply {
+            styleHomePrimary(this, "一键同步", R.drawable.ic_sync)
+            setOnClickListener { if (Operation.sync.busy) stop("sync") else start("sync") }
+        }
+        actions.add(scan, 0, dp(42), 1f)
         actions.add(Space(this), dp(10), 1)
-        actions.add(sync, 0, dp(44), 1f)
-        card.add(actions, top = 12)
-        cleanupUnavailable = button("清理已失效记录") { confirmCleanupUnavailable() }.apply {
+        actions.add(sync, 0, dp(42), 1.15f)
+        card.add(actions, top = 14)
+        cleanupUnavailable = ActionButton(this).apply {
             tag = "cleanup-unavailable"
-            setTextColor(danger)
-            background = rounded(if (dark) Color.rgb(66, 36, 40) else Color.rgb(253, 236, 236), 12)
+            textSize = 13f
+            styleHomeDanger(this, "清理已失效记录", R.drawable.ic_delete)
+            setOnClickListener { confirmCleanupUnavailable() }
             visibility = View.GONE
         }
-        card.add(cleanupUnavailable, top = 8)
+        card.add(cleanupUnavailable, height = dp(38), top = 10)
         panel.addView(column().apply { setPadding(0, dp(12), 0, 0); add(card) })
         shell.add(panel)
         val input = EditText(this).apply {
             hint = "搜索录音名称"; textSize = 14f; setSingleLine(true)
-            setPadding(dp(12), 0, dp(12), 0); background = rounded(surface, 12)
+            setPadding(dp(14), 0, dp(14), 0); background = rounded(surface, 12, border)
             setText(search)
             addTextChangedListener(object : TextWatcher {
                 override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
@@ -677,11 +778,13 @@ class MainActivity : Activity() {
         note.setTextColor(if (!busy && settings.getInfo("lastOperationFailed") == "true") danger else muted)
         authorize.visibility = if (ready) View.GONE else View.VISIBLE
         scan.isEnabled = true
-        scan.updateText(if (Operation.scan.busy) "停止刷新" else "刷新录音")
-        sync.updateText(if (Operation.sync.busy) "停止同步" else "一键同步")
+        if (Operation.scan.busy) styleHomeDanger(scan, "停止刷新", R.drawable.ic_stop)
+        else styleHomeSecondary(scan, "刷新录音", R.drawable.ic_refresh)
+        if (Operation.sync.busy) styleHomeDanger(sync, "停止同步", R.drawable.ic_stop)
+        else styleHomePrimary(sync, "一键同步", R.drawable.ic_sync)
         val unavailable = records.count { !it.available }
         cleanupUnavailable.visibility = if (cacheScan != null && unavailable > 0) View.VISIBLE else View.GONE
-        if (unavailable > 0) cleanupUnavailable.updateText("清理已失效（$unavailable 条）")
+        if (unavailable > 0) styleHomeDanger(cleanupUnavailable, "清理已失效（$unavailable 条）", R.drawable.ic_delete)
         val completion = settings.getInfo("lastCompletion")
         if (!busy && completion.isNotEmpty() && shownCompletion != completion) {
             shownCompletion = completion
