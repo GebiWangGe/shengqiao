@@ -56,14 +56,15 @@ class SyncService : Service() {
     @Volatile private var batchIndexAbort: (() -> Unit)? = null
     private var pendingBatchIndexIds: List<String>? = null
     private var batchIds: Set<String>? = null
-    private var batchIndexHits = 0
-    private var batchIndexQueued = 0
+    private val batchHitIds = mutableSetOf<String>()
     private var skipped = 0
     private var preparationError = ""
     private var syncStopped = false
     private var preparedDestination = ""
     private var indexFlushStarted = false
     private var indexFlushAttempted = false
+    private var indexFlushCancel = AtomicBoolean(false)
+    @Volatile private var indexFlushAbort: (() -> Unit)? = null
     private var indexWarning = ""
     private val outcomes = linkedMapOf<String, Outcome>()
     private val requestedDuringScan = mutableSetOf<String>()
@@ -110,7 +111,7 @@ class SyncService : Service() {
                 val id = intent.getStringExtra("id")
                 if (syncStopped || !Operation.sync.running) {
                     outcomes.clear(); preparationError = ""; skipped = 0; syncStopped = false
-                    batchIndexHits = 0; batchIndexQueued = 0
+                    batchHitIds.clear()
                     remoteIndex = RemoteSyncIndex(deferWrites = true)
                     preparedDestination = ""; indexFlushStarted = false; indexFlushAttempted = false; indexWarning = ""
                     batchIndexing = false; batchIndexCancelled = AtomicBoolean(false); pendingBatchIndexIds = null
@@ -228,6 +229,7 @@ class SyncService : Service() {
             val hits = mutableListOf<Pair<String, Outcome>>()
             var absentEntries = 0
             var changedEntries = 0
+            val mismatchReasons = linkedMapOf<String, Int>()
             var changedFiles = 0
             var failure: Exception? = null
             try {
@@ -258,21 +260,25 @@ class SyncService : Service() {
                             if (entry == null) {
                                 absentEntries++
                                 needed += r.id
-                            } else if (remoteIndex.matches(entry, r, directory, r.size, r.modifiedAt,
-                                    r.contentSha256, config.obsidianDestination)) {
-                                val unchanged = runCatching { bridge.fileInfo(r.path).contentEquals(longArrayOf(r.size, r.modifiedAt)) }
-                                    .getOrDefault(false)
-                                if (!unchanged) {
-                                    changedFiles++
-                                    needed += r.id
-                                    continue
-                                }
-                                val completed = remoteIndex.completedMark(entry, r, mark, directory, config.obsidianDestination)
-                                store.saveMark(config.destination, r.id, completed)
-                                hits += r.id to Outcome(true, r.transcript.isBlank(), version = recordingFingerprint(r))
                             } else {
-                                changedEntries++
-                                needed += r.id
+                                val reason = remoteIndex.mismatchReason(entry, r, directory, r.size, r.modifiedAt,
+                                    r.contentSha256, config.obsidianDestination)
+                                if (reason == null) {
+                                    val unchanged = runCatching { bridge.fileInfo(r.path).contentEquals(longArrayOf(r.size, r.modifiedAt)) }
+                                        .getOrDefault(false)
+                                    if (!unchanged) {
+                                        changedFiles++
+                                        needed += r.id
+                                        continue
+                                    }
+                                    val completed = remoteIndex.completedMark(entry, r, mark, directory, config.obsidianDestination)
+                                    store.saveMark(config.destination, r.id, completed)
+                                    hits += r.id to Outcome(true, r.transcript.isBlank(), version = recordingFingerprint(r))
+                                } else {
+                                    changedEntries++
+                                    mismatchReasons[reason] = (mismatchReasons[reason] ?: 0) + 1
+                                    needed += r.id
+                                }
                             }
                         }
                     }
@@ -282,18 +288,20 @@ class SyncService : Service() {
                 batchIndexing = false
                 batchIndexAbort = null
                 if (!syncStopped && !token.get()) {
+                    batchHitIds.clear()
                     hits.forEach { (id, outcome) ->
                         outcomes[id] = outcome
+                        batchHitIds += id
                         Operation.results = Operation.results - id
                     }
-                    batchIndexHits = hits.size
-                    batchIndexQueued = needed.size
                     if (failure != null) {
                         preparationError = "远程增量索引检查失败：${message(failure!!)}"
                         trace.append("[索引] 批量对比失败：${message(failure!!)}")
                     } else {
                         queue.batch(needed.distinct())
-                        trace.append("[索引] 命中 ${hits.size} 条；缺少索引 ${absentEntries} 条；本地内容或远程收据不同 ${changedEntries} 条；文件状态变化 ${changedFiles} 条；${needed.size} 条进入增量同步")
+                        val reasonDetail = if (mismatchReasons.isEmpty()) "" else "（" +
+                            mismatchReasons.entries.sortedByDescending { it.value }.joinToString(", ") { "${it.key}:${it.value}" } + "）"
+                        trace.append("[索引] 命中 ${hits.size} 条；缺少索引 ${absentEntries} 条；本地内容或远程收据不同 ${changedEntries} 条$reasonDetail；文件状态变化 ${changedFiles} 条；${needed.size} 条进入增量同步")
                     }
                 }
                 publishQueue(); changed(); pump(); stopIfIdle()
@@ -395,6 +403,7 @@ class SyncService : Service() {
                     if (result.stale || ticket.manual && refreshed != null && refreshed != result.version) {
                         queue.single(ticket.id); trace.append("[单条] 来源内容已更新，继续补同步最新版本")
                     } else {
+                        batchHitIds.remove(ticket.id)
                         outcomes[ticket.id] = result
                         val text = if (result.success) "单条同步完成" + if (result.missing) " · 缺少转写，后续可补同步" else " · 音频与转写已核对"
                             else "同步失败：${result.message}"
@@ -413,19 +422,45 @@ class SyncService : Service() {
     }
     private fun finishUploads() {
         if (batchWaiting || batchIndexing || queue.busy || !Operation.sync.busy) return
-        if (remoteIndex.hasPendingChanges() && !indexFlushAttempted && !syncStopped) {
+        if (remoteIndex.hasPendingChanges() && !indexFlushAttempted) {
             if (indexFlushStarted) return
             indexFlushStarted = true; indexFlushAttempted = true
+            val stoppedNow = syncStopped
             syncState(Operation.sync.copy(currentId = "", message = "正在保存远程增量索引…"))
             val index = remoteIndex
+            val flushToken = AtomicBoolean(false)
+            indexFlushCancel = flushToken
             uploader.execute {
-                val failure = runCatching { index.flush() }.exceptionOrNull()
+                val failure = runCatching {
+                    val config = settings.load()
+                    check(config.configured) { "请先配置 WebDAV / NAS" }
+                    val runFlush = {
+                        val dav = WebDav(config, flushToken)
+                        indexFlushAbort = { dav.abort() }
+                        index.flush(dav)
+                    }
+                    if (stoppedNow) {
+                        runFlush()
+                    } else {
+                        TransferGate.manual {
+                            NetworkRetry.run(flushToken, onRetry = { attempt, e ->
+                                trace.append("[索引重试] ${e.javaClass.simpleName}；第 ${attempt + 1} 次尝试")
+                            }) { runFlush() }
+                        }
+                    }
+                }.exceptionOrNull()
                 post {
+                    indexFlushAbort = null
+                    if (index !== remoteIndex) return@post
                     indexFlushStarted = false
-                    if (failure == null) indexWarning = ""
-                    else {
+                    if (failure == null) {
+                        indexWarning = ""
+                        trace.append("[索引] 已保存远程增量索引")
+                    } else if (!stoppedNow) {
                         indexWarning = "远程索引缓存未更新，下次同步会重新核对"
                         trace.append("[索引] 更新失败：${failure.message?.take(160) ?: failure.javaClass.simpleName}")
+                    } else {
+                        trace.append("[索引] 停止后保存失败：${failure.message?.take(160) ?: failure.javaClass.simpleName}")
                     }
                     finishUploads()
                     stopIfIdle()
@@ -436,10 +471,12 @@ class SyncService : Service() {
         val selected = batchIds?.let { ids -> outcomes.filterKeys { it in ids } } ?: outcomes
         val ok = selected.values.count { it.success }; val missing = selected.values.count { it.success && it.missing }
         val failures = selected.values.count { !it.success }
+        val hitOk = selected.count { (id, outcome) -> outcome.success && id in batchHitIds }
+        val syncedNow = selected.count { (id, outcome) -> outcome.success && id !in batchHitIds }
         val message = when {
             syncStopped -> "同步已停止，已完成的文件会保留"
             preparationError.isNotEmpty() -> preparationError
-            batchIds != null -> "同步结束 · $ok 条已同步 · $missing 条缺少转写 · $skipped 条跳过 · $failures 条失败 · 索引命中 $batchIndexHits 条 · 需同步 $batchIndexQueued 条"
+            batchIds != null -> formatBatchSummary(ok, syncedNow, hitOk, missing, skipped, failures)
             failures > 0 -> "单条同步失败：${selected.values.first { !it.success }.message}"
             else -> "单条同步完成 · $ok 条已同步" + if (missing > 0) " · $missing 条缺少转写" else ""
         }
@@ -609,7 +646,7 @@ class SyncService : Service() {
     private fun enqueueAutoSyncAfterTranscribe(id: String) {
         if (syncStopped || !Operation.sync.running) {
             outcomes.clear(); preparationError = ""; skipped = 0; syncStopped = false
-            batchIndexHits = 0; batchIndexQueued = 0
+            batchHitIds.clear()
             remoteIndex = RemoteSyncIndex(deferWrites = true)
             preparedDestination = ""; indexFlushStarted = false; indexFlushAttempted = false; indexWarning = ""
             batchIndexing = false; batchIndexCancelled = AtomicBoolean(false); pendingBatchIndexIds = null
@@ -725,6 +762,7 @@ class SyncService : Service() {
     }
     override fun onDestroy() {
         destroyed = true; scanCancelled.set(true); batchIndexCancelled.set(true); batchIndexAbort?.invoke()
+        indexFlushCancel.set(true); indexFlushAbort?.invoke(); indexFlushAbort = null
         pendingBatchIndexIds = null
         activeTranscribeCancel?.set(true); activeTranscribeAbort?.invoke(); activeTranscribeAbort = null
         transcribeQueue.clear(); activeTranscribeId = null
@@ -735,5 +773,28 @@ class SyncService : Service() {
         Operation.queuedIds = emptySet(); Operation.manualIds = emptySet(); Operation.transcribeQueuedIds = emptySet()
         wakeLock?.let { if (it.isHeld) it.release() }; wakeLock = null
         super.onDestroy()
+    }
+
+    internal companion object {
+        fun formatBatchSummary(
+            ok: Int,
+            syncedNow: Int,
+            indexHits: Int,
+            missing: Int,
+            skipped: Int,
+            failures: Int
+        ): String {
+            val headline = when {
+                ok == 0 && syncedNow == 0 && indexHits == 0 -> "共 0 条已同步"
+                syncedNow == 0 && failures == 0 && indexHits > 0 -> "共 $ok 条已同步（全部命中远程索引，无需上传）"
+                indexHits > 0 -> "共 $ok 条已同步（本次同步 $syncedNow 条，索引命中 $indexHits 条）"
+                else -> "共 $ok 条已同步（本次同步 $syncedNow 条）"
+            }
+            val parts = mutableListOf("同步结束", headline)
+            if (failures > 0) parts += "$failures 条失败"
+            if (skipped > 0) parts += "$skipped 条暂缓"
+            if (missing > 0) parts += "$missing 条缺少转写"
+            return parts.joinToString(" · ")
+        }
     }
 }
