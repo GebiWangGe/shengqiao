@@ -41,21 +41,38 @@ class AutoSyncJobService : JobService() {
                 if (JSONObject(bridge.status()).optBoolean("recorderBusy")) throw InterruptedIOException("录音机正在录制 / 播放，本轮跳过")
                 log.append("导出转写快照，检查增量")
                 SyncDependencies.store(this).use { store ->
-                    val previous = store.recordings()
-                    val loaded = RecorderSnapshot.load(bridge, previous, SyncDependencies.directory(this))
-                    val verified = if (config.textOnly) loaded.snapshot.recordings else RecordingScanner.verify(loaded.snapshot.recordings, previous, bridge, task.cancelled, loaded.cached) { _, _ -> }
-                    if (task.cancelled.get()) throw InterruptedIOException("任务已让位手动操作")
-                    val canonical = store.replaceSnapshot(Snapshot(verified, loaded.snapshot.orphanSentences, loaded.snapshot.deleted))
+                    val directory = SyncDependencies.directory(this)
+                    val previousHeaders = store.scannerPriors()
+                    val exported = RecorderSnapshot.exportToFile(bridge, directory)
+                    try {
+                        val file = exported.file
+                        if (file != null) {
+                            MetadataParser.stage(file, directory, task.cancelled).use { staged ->
+                                val verified = if (config.textOnly) staged.headers else RecordingScanner.verify(staged.headers, previousHeaders, bridge, task.cancelled, exported.cached) { _, _ -> }
+                                if (task.cancelled.get()) throw InterruptedIOException("任务已让位手动操作")
+                                store.replaceSnapshotStreaming(staged, verified)
+                            }
+                            exported.commit(directory)
+                        } else {
+                            val activeHeaders = store.recordingHeaders()
+                            val verified = if (config.textOnly) activeHeaders else RecordingScanner.verify(activeHeaders, activeHeaders, bridge, task.cancelled, true) { _, _ -> }
+                            if (task.cancelled.get()) throw InterruptedIOException("任务已让位手动操作")
+                            store.updateVerifiedHeaders(verified)
+                        }
+                    } catch (e: Throwable) {
+                        exported.cleanup()
+                        throw e
+                    }
                     settings.info("lastScan", System.currentTimeMillis().toString())
-                    val marks = store.marks(config.destination)
-                    val pending = canonical.filter { it.available && it.skipReason.isEmpty() && (!config.textOnly || it.hasText) && config.rules.rejection(it) == null && store.state(it, marks[it.id] ?: SyncMark(), config.obsidianDestination, config.textOnly) != "已同步" }
-                    if (pending.isEmpty()) result = "没有增量，无需上传（未访问 WebDAV）"
+                    val pendingIds = store.pendingSyncIds(config.destination, config.obsidianDestination, config.textOnly, config.rules)
+                    if (pendingIds.isEmpty()) result = "没有增量，无需上传（未访问 WebDAV）"
                     else {
                         var success = 0; var failures = 0
                         val remoteIndex = RemoteSyncIndex(deferWrites = true)
                         var preparedDestination = ""
-                        for (r in pending) {
+                        for (id in pendingIds) {
                             if (task.cancelled.get()) throw InterruptedIOException("任务已让位手动操作")
+                            val r = store.recording(id) ?: continue
                             try {
                                 TransferGate.background(task.cancelled) {
                                     var mark = store.mark(config.destination, r.id)

@@ -33,6 +33,28 @@ class TextSyncTest {
         assertEquals(updated, SyncRules.read(updated.json()))
     }
 
+    @Test fun textOnlyDeleteUsesOnlyTheTextDirectory() {
+        MockWebServer().use { server ->
+            val disk = RemoteRenameTest.DavDisk()
+            server.dispatcher = disk
+            val config = DavConfig(url = server.url("/").toString(), allowHttp = true,
+                folder = "/audio", obsidianFolder = "/notes", textOnly = true)
+            val notes = ObsidianSync(WebDav(config.obsidianConfig), config.obsidianDestination)
+            notes.prepare()
+            val receipt = notes.uploadWithReceipt(r, allowSummaryOnly = true)
+            disk.put("/audio/" + r.id + "/audio.mp3", "existing audio backup")
+            disk.requests.clear()
+
+            RemoteDelete.deleteRecording(r, SyncMark(obsidian = receipt.fingerprint),
+                WebDav(config), WebDav(config.obsidianConfig), config.obsidianDestination)
+
+            assertTrue(disk.has("/audio/" + r.id + "/audio.mp3"))
+            assertFalse(disk.has("/notes/" + receipt.path))
+            assertFalse(disk.has("/notes/.shengqiao/" + r.id + ".json"))
+            assertTrue(disk.requests.all { it.second.startsWith("/notes/") })
+        }
+    }
+
     @Test fun summaryThenTranscriptUseSameNoteAndNeverTouchAudio() {
         MockWebServer().use { server ->
             val disk = RemoteRenameTest.DavDisk()

@@ -57,6 +57,35 @@ class Settings(private val context: Context) {
             "服务器配置保存失败"
         }
     }
+    fun loadTranscription(): TranscriptionConfig {
+        val encrypted = prefs.getString("transcription", null) ?: return TranscriptionConfig()
+        val bytes = Base64.decode(encrypted, Base64.NO_WRAP)
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(128, bytes.copyOfRange(0, 12)))
+        val o = JSONObject(String(cipher.doFinal(bytes.copyOfRange(12, bytes.size)), Charsets.UTF_8))
+        val provider = TranscriptionProvider.fromId(o.optString("providerId"))
+        return TranscriptionConfig(
+            providerId = provider.id,
+            endpoint = o.optString("endpoint", provider.defaultEndpoint),
+            apiKey = o.optString("apiKey"),
+            model = o.optString("model", provider.models.firstOrNull().orEmpty()),
+            allowHttp = o.optBoolean("allowHttp")
+        )
+    }
+    fun saveTranscription(config: TranscriptionConfig) {
+        val o = JSONObject()
+            .put("providerId", config.provider.id)
+            .put("endpoint", config.effectiveEndpoint)
+            .put("apiKey", config.apiKey)
+            .put("model", config.effectiveModel)
+            .put("allowHttp", config.allowHttp)
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, key())
+        val data = cipher.iv + cipher.doFinal(o.toString().toByteArray(Charsets.UTF_8))
+        check(prefs.edit().putString("transcription", Base64.encodeToString(data, Base64.NO_WRAP)).commit()) {
+            "远程转写配置保存失败"
+        }
+    }
     fun getInfo(name: String, fallback: String = ""): String = prefs.getString(name, fallback) ?: fallback
     fun info(name: String, value: String) { prefs.edit().putString(name, value).apply() }
 }

@@ -58,6 +58,110 @@ class IdentityDeviceTest {
         assertEquals(2, db.recordings().size)
     }
 
+    @Test fun deletedRecordingStaysHiddenUntilRenamedOrTranscriptChanges() = isolated("delete-tombstone-test.db") { db ->
+        val first = record()
+        db.replaceSnapshot(Snapshot(listOf(first), 0, 0))
+        db.saveMark("nas", first.id, SyncMark(audio = first.contentSha256, text = first.transcriptHash,
+            metadata = first.metadataHash, time = 100))
+        db.markDeleted(first)
+        assertTrue(db.recordings().isEmpty())
+        assertEquals("", db.mark("nas", first.id).audio)
+
+        // Unchanged source stays hidden on subsequent scans.
+        val unchanged = db.replaceSnapshot(Snapshot(listOf(first), 0, 0))
+        assertTrue(unchanged.isEmpty())
+        assertTrue(db.recordings().isEmpty())
+
+        // Renaming the same audio content resurrects it as a fresh unsynced record.
+        val renamed = record("b".repeat(40), "改名后的会议")
+        val resurrected = db.replaceSnapshot(Snapshot(listOf(renamed), 0, 0))
+        assertEquals(1, resurrected.size)
+        assertEquals(renamed.id, resurrected.single().id)
+        assertEquals("未同步", db.state(resurrected.single(), db.mark("nas", resurrected.single().id)))
+        assertTrue(db.deletedRecords().isEmpty())
+
+        // Delete again and verify transcript edit resurrects it.
+        db.markDeleted(resurrected.single())
+        assertTrue(db.replaceSnapshot(Snapshot(listOf(renamed), 0, 0)).isEmpty())
+        val updatedText = renamed.copy(transcript = "新增转写", transcriptJson = "{\"sentences\":[\"新增转写\"]}")
+        val afterText = db.replaceSnapshot(Snapshot(listOf(updatedText), 0, 0))
+        assertEquals(1, afterText.size)
+        assertEquals("新增转写", afterText.single().transcript)
+        assertEquals("未同步", db.state(afterText.single(), db.mark("nas", afterText.single().id)))
+    }
+
+    @Test fun remoteTranscriptSurvivesSystemScanAndCanBeOverwrittenByLaterRemoteRun() = isolated("remote-transcript-test.db") { db ->
+        val empty = record().copy(transcript = "", transcriptJson = "{\"sentences\":[]}")
+        db.replaceSnapshot(Snapshot(listOf(empty), 0, 0))
+        db.saveMark("nas", empty.id, SyncMark(audio = empty.contentSha256, text = "", metadata = empty.metadataHash, time = 50))
+        assertEquals("已同步", db.state(db.recording(empty.id)!!, db.mark("nas", empty.id)))
+
+        // 1) Save first remote API transcript -> source tagged & status becomes 待更新
+        val saved1 = db.saveRemoteTranscript(
+            empty.id,
+            "[00:00:01] 说话人1\nMiniMax 首次转写",
+            "{\"schemaVersion\":1,\"transcriptSource\":\"remote:minimax\",\"sentences\":[{\"text\":\"MiniMax 首次转写\"}]}",
+            "remote:minimax",
+            1000L
+        )!!
+        assertEquals("remote:minimax", saved1.transcriptSource)
+        assertEquals(1000L, saved1.transcriptUpdatedAt)
+        assertEquals("待更新", db.state(saved1, db.mark("nas", saved1.id)))
+
+        // 2) Later Xiaomi SoundRecorder finishes system transcription -> MUST NOT overwrite remote transcript
+        val xiaomiFinished = empty.copy(
+            transcript = "[00:00:01] 说话人1\n小米自带转写",
+            transcriptJson = "{\"sentences\":[\"小米自带转写\"]}",
+            summary = "小米新增摘要"
+        )
+        val afterScan = db.replaceSnapshot(Snapshot(listOf(xiaomiFinished), 0, 0)).single()
+        assertEquals(saved1.transcript, afterScan.transcript)
+        assertEquals(saved1.transcriptJson, afterScan.transcriptJson)
+        assertEquals("remote:minimax", afterScan.transcriptSource)
+        assertEquals("小米新增摘要", afterScan.summary)
+
+        // 3) User runs remote transcription again -> latest remote run overwrites previous one
+        val saved2 = db.saveRemoteTranscript(
+            empty.id,
+            "[00:00:01]\nGroq 重新转写",
+            "{\"schemaVersion\":1,\"transcriptSource\":\"remote:groq\",\"sentences\":[{\"text\":\"Groq 重新转写\"}]}",
+            "remote:groq",
+            2000L
+        )!!
+        assertEquals("remote:groq", saved2.transcriptSource)
+        assertEquals("[00:00:01]\nGroq 重新转写", saved2.transcript)
+
+        // 4) Deleting a remotely-transcribed record keeps unchanged Xiaomi recording hidden on next scan
+        db.markDeleted(saved2)
+        assertTrue(db.replaceSnapshot(Snapshot(listOf(xiaomiFinished), 0, 0)).isEmpty())
+    }
+
+    @Test fun upgradeV5ToV6AddsTranscriptSourceColumns() {
+        val name = "upgrade-v5-test.db"
+        context.deleteDatabase(name)
+        try {
+            SQLiteDatabase.openOrCreateDatabase(context.getDatabasePath(name), null).use { db ->
+                db.execSQL("""CREATE TABLE recordings(id TEXT PRIMARY KEY,title TEXT,path TEXT,size INTEGER,
+                    duration INTEGER,created INTEGER,transcript TEXT,transcript_json TEXT,summary TEXT,
+                    metadata TEXT,available INTEGER,seen INTEGER,source_id TEXT,content_sha256 TEXT,modified_at INTEGER,skip_reason TEXT)""")
+                db.execSQL("""CREATE TABLE sync_marks(destination TEXT,id TEXT,audio TEXT,text TEXT,
+                    summary TEXT,metadata TEXT,time INTEGER,error TEXT,remote_id TEXT,obsidian TEXT,PRIMARY KEY(destination,id))""")
+                db.execSQL("""CREATE TABLE deleted_recordings(id TEXT PRIMARY KEY,source_id TEXT,path TEXT,size INTEGER,
+                    modified_at INTEGER,content_sha256 TEXT,title TEXT,transcript_hash TEXT,summary_hash TEXT,metadata_hash TEXT,deleted_at INTEGER)""")
+                db.execSQL("INSERT INTO recordings VALUES(?, '旧录音','/old.mp3',3,1,1,'旧转写','{}','','{}',1,1,?,?,1,'')",
+                    arrayOf(id, id, "d".repeat(64)))
+                db.version = 5
+            }
+            Store(context, name).use { db ->
+                val loaded = db.recording(id)!!
+                assertEquals("", loaded.transcriptSource)
+                assertEquals(0L, loaded.transcriptUpdatedAt)
+                val updated = db.saveRemoteTranscript(id, "远程转写", "{\"sentences\":[]}", "remote:minimax")!!
+                assertEquals("remote:minimax", updated.transcriptSource)
+            }
+        } finally { context.deleteDatabase(name) }
+    }
+
     @Test fun upgradeV1PreservesReceiptsAndUsesTheirHashToRecognizeRename() {
         val name = "upgrade-test.db"
         context.deleteDatabase(name)

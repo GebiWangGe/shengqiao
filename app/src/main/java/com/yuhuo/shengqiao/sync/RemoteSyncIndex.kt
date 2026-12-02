@@ -28,35 +28,47 @@ class RemoteSyncIndex(private val deferWrites: Boolean = false, val allowFastPat
     }
 
     fun matches(entry: JSONObject, r: Recording, directory: String, audioBytes: Long,
-                sourceModifiedAt: Long, audioHash: String, noteDestination: String): Boolean {
+                sourceModifiedAt: Long, audioHash: String, noteDestination: String): Boolean =
+        mismatchReason(entry, r, directory, audioBytes, sourceModifiedAt, audioHash, noteDestination) == null
+
+    fun mismatchReason(entry: JSONObject, r: Recording, directory: String, audioBytes: Long,
+                       sourceModifiedAt: Long, audioHash: String, noteDestination: String): String? {
         val transcriptJsonHash = r.transcriptHash
         val transcriptTextHash = if (transcriptJsonHash.isEmpty()) "" else hash(r.transcript)
         val noteFingerprint = if (r.transcript.isNotBlank()) MarkdownExport.fingerprint(r, noteDestination) else ""
-        if (entry.optInt("schemaVersion") != 1 || entry.optString("recordingId") != r.id ||
-            entry.optString("remoteDirectory") != directory || entry.optString("title") != r.title ||
-            entry.optString("sourceSha1") != r.sourceId || entry.optString("contentSha256") != audioHash ||
-            entry.optLong("sourceModifiedAt", -1) != sourceModifiedAt) return false
-        val indexedNames = entry.optJSONObject("files") ?: return false
+        if (entry.optInt("schemaVersion") != 1) return "schemaVersion"
+        if (entry.optString("recordingId") != r.id) return "recordingId"
+        if (entry.optString("remoteDirectory") != directory) return "remoteDirectory"
+        if (entry.optString("title") != r.title) return "title"
+        if (entry.optString("sourceSha1") != r.sourceId) return "sourceSha1"
+        if (entry.optString("contentSha256") != audioHash) return "contentSha256"
+        if (entry.optLong("sourceModifiedAt", -1) != sourceModifiedAt) return "sourceModifiedAt"
+        val indexedNames = entry.optJSONObject("files") ?: return "files"
         val names = RemoteNames.files(r)
         for (key in listOf("audio", "transcriptText", "transcriptJson", "summary"))
-            if (indexedNames.optString(key) != names.optString(key)) return false
-        if (indexedNames.optString("metadata") != "metadata.json" ||
-            indexedNames.optString("manifest") != "manifest.json") return false
-        val hashes = entry.optJSONObject("hashes") ?: return false
-        if (hashes.optString("audio") != audioHash || hashes.optString("transcriptJson") != transcriptJsonHash ||
-            hashes.optString("transcriptText") != transcriptTextHash || hashes.optString("summary") != r.summaryHash ||
-            hashes.optString("metadata") != r.metadataHash) return false
-        val sizes = entry.optJSONObject("bytes") ?: return false
-        if (sizes.optLong("audio", -1) != audioBytes ||
-            sizes.optLong("transcriptJson", -1) != (if (transcriptJsonHash.isEmpty()) 0 else r.transcriptJson.toByteArray(Charsets.UTF_8).size.toLong()) ||
-            sizes.optLong("transcriptText", -1) != (if (transcriptTextHash.isEmpty()) 0 else r.transcript.toByteArray(Charsets.UTF_8).size.toLong()) ||
-            sizes.optLong("summary", -1) != (if (r.summaryHash.isEmpty()) 0 else r.summary.toByteArray(Charsets.UTF_8).size.toLong()) ||
-            sizes.optLong("metadata", -1) != r.metadata.toByteArray(Charsets.UTF_8).size.toLong()) return false
-        val notes = entry.optJSONObject("obsidian") ?: return false
-        if (noteFingerprint.isEmpty()) return notes.optString("fingerprint").isEmpty()
-        return notes.optString("destination") == noteDestination && notes.optString("fingerprint") == noteFingerprint &&
-            notes.optString("path").isNotBlank() && notes.optString("sha256").matches(Regex("[a-f0-9]{64}")) &&
-            notes.optLong("bytes", -1) >= 0
+            if (indexedNames.optString(key) != names.optString(key)) return "files.$key"
+        if (indexedNames.optString("metadata") != "metadata.json") return "files.metadata"
+        if (indexedNames.optString("manifest") != "manifest.json") return "files.manifest"
+        val hashes = entry.optJSONObject("hashes") ?: return "hashes"
+        if (hashes.optString("audio") != audioHash) return "hashes.audio"
+        if (hashes.optString("transcriptJson") != transcriptJsonHash) return "hashes.transcriptJson"
+        if (hashes.optString("transcriptText") != transcriptTextHash) return "hashes.transcriptText"
+        if (hashes.optString("summary") != r.summaryHash) return "hashes.summary"
+        if (hashes.optString("metadata") != r.metadataHash) return "hashes.metadata"
+        val sizes = entry.optJSONObject("bytes") ?: return "bytes"
+        if (sizes.optLong("audio", -1) != audioBytes) return "bytes.audio"
+        if (sizes.optLong("transcriptJson", -1) != (if (transcriptJsonHash.isEmpty()) 0L else r.transcriptJson.toByteArray(Charsets.UTF_8).size.toLong())) return "bytes.transcriptJson"
+        if (sizes.optLong("transcriptText", -1) != (if (transcriptTextHash.isEmpty()) 0L else r.transcript.toByteArray(Charsets.UTF_8).size.toLong())) return "bytes.transcriptText"
+        if (sizes.optLong("summary", -1) != (if (r.summaryHash.isEmpty()) 0L else r.summary.toByteArray(Charsets.UTF_8).size.toLong())) return "bytes.summary"
+        if (sizes.optLong("metadata", -1) != r.metadata.toByteArray(Charsets.UTF_8).size.toLong()) return "bytes.metadata"
+        val notes = entry.optJSONObject("obsidian") ?: return "obsidian"
+        if (noteFingerprint.isEmpty()) return if (notes.optString("fingerprint").isEmpty()) null else "obsidian.extra"
+        if (notes.optString("destination") != noteDestination) return "obsidian.destination"
+        if (notes.optString("fingerprint") != noteFingerprint) return "obsidian.fingerprint"
+        if (notes.optString("path").isBlank()) return "obsidian.path"
+        if (!notes.optString("sha256").matches(Regex("[a-f0-9]{64}"))) return "obsidian.sha256"
+        if (notes.optLong("bytes", -1) < 0) return "obsidian.bytes"
+        return null
     }
 
     fun completedMark(entry: JSONObject, r: Recording, previous: SyncMark, directory: String,
@@ -74,6 +86,17 @@ class RemoteSyncIndex(private val deferWrites: Boolean = false, val allowFastPat
         writer = dav
         dirty = true
         if (!deferWrites) flush(dav)
+    }
+
+    @Synchronized fun remove(dav: WebDav, id: String): Boolean {
+        require(id.matches(Regex("[a-f0-9]{40}|[a-f0-9]{64}"))) { "远程索引录音 ID 无效" }
+        load(dav)
+        if (!records.has(id)) return false
+        records.remove(id)
+        writer = dav
+        dirty = true
+        if (!deferWrites) flush(dav)
+        return true
     }
 
     @Synchronized fun flush() {
